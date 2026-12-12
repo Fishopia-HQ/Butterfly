@@ -60,9 +60,10 @@ decrypt them.
 
 ## Not built yet
 
-- **Multi-image loading.** Embedded `Frameworks/*.framework` and `.dylib` files are not
-  loaded, so their exports are not resolved. The sample has none, so this can't be
-  tested with it.
+- **Framework call-through.** `ipa load` finds embedded `Frameworks/` binaries, lists their
+  exports, and reports which of the app's unresolved imports they satisfy. The emulator
+  does not yet map those frameworks or send the app's calls to them. The test fixture is
+  `build/frameworks-test/Sample-with-Frameworks.ipa`, a sample copy with a hand-built dylib.
 - **Chained fixups and export trie on a real binary.** Both are tested with synthetic
   data only. Real iOS 15+ binaries have not been available here.
 - **arm64e and newer pointer formats** in chained fixups return explicit errors.

@@ -699,6 +699,7 @@ fn load_ipa(path: &Path) -> Result<(), Box<dyn Error>> {
         "Symbols the runtime must provide: {}",
         image.unresolved_symbols.join(", ")
     );
+    report_frameworks(path, &image.unresolved_symbols)?;
     println!("Static load only; nothing was executed.");
     Ok(())
 }
@@ -985,6 +986,57 @@ fn show_screen(
             }
         }
     }
+}
+
+/// Lists the exports of each embedded framework and the app's unresolved imports they cover.
+fn report_frameworks(path: &Path, unresolved: &[String]) -> Result<(), Box<dyn Error>> {
+    let frameworks = ipa::embedded_frameworks(path)?;
+    if frameworks.is_empty() {
+        println!("Embedded frameworks: none");
+        return Ok(());
+    }
+    // Unresolved names are qualified as `library!symbol`; exports are plain symbol names.
+    let wanted: HashSet<&str> = unresolved
+        .iter()
+        .map(|name| name.rsplit('!').next().unwrap_or(name.as_str()))
+        .collect();
+    for (name, bytes) in &frameworks {
+        println!("Embedded {name}:");
+        let binary = butterfly_macho::parse(bytes).map_err(|e| format!("cannot parse {name}: {e}"))?;
+        let Some(slice) = binary.slices.first() else {
+            println!("  no Mach-O image");
+            continue;
+        };
+        let text_base = slice
+            .segments
+            .iter()
+            .find(|segment| segment.name == "__TEXT")
+            .map(|segment| segment.vmaddr)
+            .unwrap_or(0);
+        let trie = slice
+            .exports_trie
+            .and_then(|(offset, size)| bytes.get(offset as usize..offset as usize + size as usize))
+            .unwrap_or(&[]);
+        let exports = butterfly_macho::exports::decode(trie).map_err(|e| format!("{name}: {e}"))?;
+        let mut satisfied = Vec::new();
+        for export in &exports {
+            match &export.kind {
+                butterfly_macho::exports::ExportKind::Regular { address } => {
+                    println!("  export {} at 0x{:x}", export.name, text_base + address)
+                }
+                other => println!("  export {} ({other:?})", export.name),
+            }
+            if wanted.contains(export.name.as_str()) {
+                satisfied.push(export.name.as_str());
+            }
+        }
+        if satisfied.is_empty() {
+            println!("  satisfies none of the app's unresolved imports");
+        } else {
+            println!("  satisfies app imports: {}", satisfied.join(", "));
+        }
+    }
+    Ok(())
 }
 
 fn main() {

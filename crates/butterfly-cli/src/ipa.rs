@@ -78,6 +78,61 @@ fn valid_bundle_executable(value: &str) -> bool {
 }
 
 /// Inspects an IPA from disk and returns its app metadata and executable bytes.
+/// Mach-O binaries in the app's Frameworks folder, as (path in the archive, bytes).
+/// Covers `Frameworks/<Name>.framework/<Name>` and `Frameworks/<Name>.dylib`.
+pub fn embedded_frameworks(path: impl AsRef<std::path::Path>) -> Result<Vec<(String, Vec<u8>)>, IpaError> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| IpaError(format!("cannot open archive: {e}")))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| IpaError(format!("not a valid archive: {e}")))?;
+    let mut found = Vec::new();
+    for index in 0..archive.len() {
+        let name = match archive.name_for_index(index) {
+            Some(name) => name.to_string(),
+            None => continue,
+        };
+        if !is_embedded_binary(&name) {
+            continue;
+        }
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|e| IpaError(format!("cannot read {name}: {e}")))?;
+        let mut bytes = Vec::new();
+        entry
+            .read_to_end(&mut bytes)
+            .map_err(|e| IpaError(format!("cannot read {name}: {e}")))?;
+        found.push((name, bytes));
+    }
+    Ok(found)
+}
+
+fn is_embedded_binary(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('/').collect();
+    if parts.len() < 4 || parts[0] != "Payload" || !parts[1].ends_with(".app") || parts[2] != "Frameworks" {
+        return false;
+    }
+    match parts.as_slice() {
+        [_, _, _, dylib] => dylib.ends_with(".dylib"),
+        [_, _, _, framework, binary] => {
+            framework.strip_suffix(".framework").is_some_and(|stem| stem == *binary)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod embedded_name_tests {
+    use super::is_embedded_binary;
+
+    #[test]
+    fn recognizes_framework_and_dylib_binaries() {
+        assert!(is_embedded_binary("Payload/App.app/Frameworks/Demo.framework/Demo"));
+        assert!(is_embedded_binary("Payload/App.app/Frameworks/libHelper.dylib"));
+        assert!(!is_embedded_binary("Payload/App.app/Frameworks/Demo.framework/Info.plist"));
+        assert!(!is_embedded_binary("Payload/App.app/App"));
+        assert!(!is_embedded_binary("Payload/App.app/Frameworks/Demo.framework/Demo/extra"));
+    }
+}
+
 pub fn inspect_file(path: impl AsRef<std::path::Path>) -> Result<ArchiveMetadata, IpaError> {
     let path = path.as_ref();
     let file = std::fs::File::open(path)
