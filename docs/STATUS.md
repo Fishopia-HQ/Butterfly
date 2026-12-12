@@ -100,6 +100,10 @@ entry points it calls are being implemented in `crates/butterfly-emu/src/swift.r
 - Coverage: 52 of the 142 Swift runtime functions Feather imports. Also done: error
   retain and release, static and stack objects, task and coroutine allocation,
   default-actor hooks, and traps for unexpected states that report a clear fault.
+- Metadata reading: `butterfly ipa load` decodes the image's nominal type descriptors
+  (`__swift5_types`). On Feather it finds 2,449 types, with their kinds and names (for
+  example `DownloadManager`, `CGSize`). This is checked against real data, not synthetic
+  bytes.
 - Not done (90): metadata layout and generic metadata, dynamic casts, key paths, async
   tasks and task groups, array element operations, and typed errors. These need the
   metadata layout first, so they stop with a clear "unimplemented import" message.

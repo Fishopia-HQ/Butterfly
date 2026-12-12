@@ -12,6 +12,7 @@ use std::fmt;
 
 mod objc;
 mod swift;
+pub mod swift_types;
 use objc::Runtime;
 
 pub mod host;

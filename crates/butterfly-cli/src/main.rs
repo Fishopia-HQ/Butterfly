@@ -699,6 +699,18 @@ fn load_ipa(path: &Path) -> Result<(), Box<dyn Error>> {
         "Symbols the runtime must provide: {}",
         image.unresolved_symbols.join(", ")
     );
+    let binary = butterfly_macho::parse(&metadata.executable_bytes)
+        .map_err(|e| format!("cannot parse executable: {e}"))?;
+    let slice = binary
+        .slices
+        .iter()
+        .find(|s| matches!(s.architecture, butterfly_macho::Architecture::Arm64))
+        .ok_or("the executable has no arm64 slice")?;
+    let types = butterfly_emu::swift_types::type_descriptors(&image, &slice.sections)?;
+    println!("Swift nominal types: {}", types.len());
+    for ty in types.iter().take(12) {
+        println!("  {:?} {}", ty.kind, ty.name);
+    }
     report_frameworks(path, &image.unresolved_symbols)?;
     println!("Static load only; nothing was executed.");
     Ok(())
