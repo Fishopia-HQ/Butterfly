@@ -8,6 +8,7 @@ let package = Package(
     products: [
         .library(name: "ButterflyKit", targets: ["ButterflyKit"]),
         .library(name: "UIKit", targets: ["UIKit"]),
+        .library(name: "AppKit", targets: ["AppKit"]),
         .library(name: "WebKit", targets: ["WebKit"]),
         .library(name: "CoreGraphics", targets: ["CoreGraphics"]),
         .library(name: "CoreFoundation", targets: ["CoreFoundation"]),
@@ -43,6 +44,11 @@ let package = Package(
             name: "UIKit",
             dependencies: ["ButterflyKit"],
             path: "Sources/UIKit"
+        ),
+        .target(
+            name: "AppKit",
+            dependencies: ["ButterflyKit"],
+            path: "Sources/AppKit"
         ),
         .target(
             name: "WebKit",

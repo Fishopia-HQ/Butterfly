@@ -1,0 +1,5 @@
+[app]
+name = "AppKit Hello"
+bundle_id = "dev.example.appkit-hello"
+version = "0.1.0"
+entry = "src/main.swift"

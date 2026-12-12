@@ -344,8 +344,10 @@ fn build_app(app_dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
     kit.extend(strings(&["-ldl", "-lpthread", "-lm"]));
     run_tool("swiftc", &kit, None)?;
 
+    let mut module_libs: Vec<String> = Vec::new();
     for module in [
         "UIKit",
+        "AppKit",
         "WebKit",
         "CoreFoundation",
         "CoreGraphics",
@@ -381,7 +383,16 @@ fn build_app(app_dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
                 .to_string(),
         );
         shim.extend(sources.iter().map(|p| p.display().to_string()));
+        // Build the module as a shared library too, so apps that use its code can link it.
+        let lib = out.join(format!("lib{module}.so"));
+        shim.extend(strings(&["-emit-library", "-o"]));
+        shim.push(lib.display().to_string());
+        shim.extend(strings(&["-L"]));
+        shim.push(out.display().to_string());
+        shim.extend(strings(&["-lButterflyKit", "-Xlinker", "-rpath", "-Xlinker"]));
+        shim.push(out.display().to_string());
         run_tool("swiftc", &shim, None)?;
+        module_libs.push(module.to_string());
     }
 
     println!("==> app: {name}");
@@ -408,6 +419,7 @@ fn build_app(app_dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
     app.push(out.display().to_string());
     app.push(runtime_lib.display().to_string());
     app.extend(sdl);
+    app.extend(module_libs.iter().map(|m| format!("-l{m}")));
     app.extend(strings(&["-ldl", "-lpthread", "-lm", "-o"]));
     app.push(exe.display().to_string());
     run_tool("swiftc", &app, None)?;
