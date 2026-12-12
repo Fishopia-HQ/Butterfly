@@ -84,6 +84,20 @@ decrypt them.
 
 Tests: `cargo test --workspace` (58 tests at the time of writing).
 
+## Swift runtime (in progress)
+
+Feather.ipa (a SwiftUI app) loads and runs through its Objective-C setup. The Swift runtime
+entry points it calls are being implemented in `crates/butterfly-emu/src/swift.rs`:
+
+- Done: heap allocation (`swift_allocObject`, `swift_slowAlloc`), reference counting
+  (`swift_retain`/`release` and variants, without freeing memory yet), uniqueness checks,
+  `swift_once`, access and throw hooks, singleton metadata and witness tables (stable
+  blocks, not yet filled in).
+- Stops at: SwiftUI's `App.main()`. SwiftUI is not in the app bundle, so reaching a
+  SwiftUI window needs a SwiftUI layer of our own.
+- Remaining Swift runtime calls: about 130, including metadata layout, dynamic casts,
+  key paths, async tasks, and weak references.
+
 ## Modules
 
 - **CoreMedia:** time values (`CMTime`) and `CMAudioPlayer`, which plays 16-bit PCM WAV

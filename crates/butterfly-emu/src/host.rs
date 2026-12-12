@@ -51,6 +51,7 @@ pub fn default_host() -> HashMap<&'static str, HostFn> {
         Machine::objc_set_property_nonatomic,
     );
     host.insert("_UIApplicationMain", ui_application_main);
+    crate::swift::register(&mut host);
     host
 }
 

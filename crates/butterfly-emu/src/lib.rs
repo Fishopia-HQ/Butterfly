@@ -11,6 +11,7 @@ use std::ffi::{c_int, c_void, CStr};
 use std::fmt;
 
 mod objc;
+mod swift;
 use objc::Runtime;
 
 pub mod host;
@@ -90,6 +91,9 @@ const EXIT_ADDRESS: u64 = 0x0000_6000_0000_0000;
 const DATA_BASE: u64 = 0x0000_5000_0000_0000;
 const DATA_SIZE: u64 = 0x0001_0000;
 const DATA_OBJECT_SIZE: u64 = 64;
+/// Swift objects are allocated here, separate from the Objective-C arena.
+pub(crate) const HEAP_BASE: u64 = 0x0000_5800_0000_0000;
+pub(crate) const HEAP_SIZE: u64 = 0x0100_0000;
 /// `brk #0`: traps if a stub is ever executed without the host intercepting it.
 const BRK_0: u32 = 0xd420_0000;
 
@@ -195,6 +199,9 @@ pub struct Machine {
     button_actions: HashMap<u64, (u64, u64)>,
     presented: Vec<u64>,
     view_frames: HashMap<u64, [f64; 4]>,
+    heap_next: u64,
+    swift_metadata: HashMap<u64, u64>,
+    witness_tables: HashMap<u64, u64>,
     controller_views: HashMap<u64, u64>,
     view_children: HashMap<u64, Vec<u64>>,
     arrays: HashMap<u64, Vec<u64>>,
@@ -223,6 +230,9 @@ impl Machine {
             button_actions: HashMap::new(),
             presented: Vec::new(),
             view_frames: HashMap::new(),
+            heap_next: HEAP_BASE,
+            swift_metadata: HashMap::new(),
+            witness_tables: HashMap::new(),
             controller_views: HashMap::new(),
             view_children: HashMap::new(),
             arrays: HashMap::new(),
@@ -855,6 +865,32 @@ impl Machine {
         Ok(0)
     }
 
+    /// Reserves `size` bytes (at least 16, 16-byte aligned) in the Swift heap.
+    fn heap_alloc(&mut self, size: u64) -> Result<u64, EmuError> {
+        let size = size
+            .max(16)
+            .checked_add(15)
+            .map(|value| value & !15)
+            .ok_or_else(|| EmuError::Image("allocation size overflow".into()))?;
+        let address = self.heap_next;
+        let end = address
+            .checked_add(size)
+            .filter(|end| *end <= HEAP_BASE + HEAP_SIZE)
+            .ok_or_else(|| EmuError::Image("Swift heap is full".into()))?;
+        self.heap_next = end;
+        Ok(address)
+    }
+
+    fn write_u64(&mut self, address: u64, value: u64) -> Result<(), EmuError> {
+        self.write_mem(address, &value.to_le_bytes())
+    }
+
+    /// Makes the emulator continue at `address` when the current host function returns,
+    /// with the link register still pointing at the original caller.
+    fn redirect(&mut self, address: u64) {
+        self.pc_override = Some(address);
+    }
+
     fn map(&mut self, address: u64, size: u64) -> Result<(), EmuError> {
         let size = usize::try_from(size).map_err(|_| EmuError::Image("region too large".into()))?;
         // SAFETY: plain FFI call with a valid engine handle.
@@ -1035,6 +1071,7 @@ pub fn start_with_frameworks(
     let image_size = round_up(image.memory.len() as u64);
     machine.map(image.load_base, image_size)?;
     machine.write_mem(image.load_base, &image.memory)?;
+    machine.map(HEAP_BASE, HEAP_SIZE)?;
     for framework in frameworks {
         let size = round_up(framework.memory.len() as u64);
         machine.map(framework.load_base, size)?;
@@ -1161,6 +1198,40 @@ mod tests {
             sections: Vec::new(),
             bind_slots: Vec::new(),
         }
+    }
+
+    /// Calls `swift_allocObject(0x1234, 32, 0)` through a stub and returns.
+    fn swift_alloc_program() -> Vec<u8> {
+        let words: [u32; 8] = [
+            0xaa1e_03e9, // mov x9, x30
+            0xd282_4680, // mov x0, #0x1234 (metadata)
+            0xd280_0401, // mov x1, #32 (size)
+            0xd280_0002, // mov x2, #0 (alignment mask)
+            0x5800_0090, // ldr x16, stub
+            0xd63f_0200, // blr x16
+            0xaa09_03fe, // mov x30, x9
+            0xd65f_03c0, // ret
+        ];
+        let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bytes.extend_from_slice(&STUB.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn swift_alloc_object_writes_a_header_in_the_heap() {
+        let mut image = image();
+        let code = swift_alloc_program();
+        image.memory[..code.len()].copy_from_slice(&code);
+        image.stubs[0].symbol = "_swift_allocObject".into();
+        let mut host = HashMap::new();
+        crate::swift::register(&mut host);
+
+        let (session, report) = start(&image, &image.stubs, host, Limits::default()).unwrap();
+        assert_eq!(report.stop, Stop::Returned);
+        let object = report.return_value;
+        assert!((HEAP_BASE..HEAP_BASE + HEAP_SIZE).contains(&object));
+        assert_eq!(session.machine.read_u64(object).unwrap(), 0x1234);
+        assert_eq!(session.machine.read_u64(object + 8).unwrap(), 1);
     }
 
     #[test]
