@@ -19,6 +19,15 @@ use std::error::Error;
 use std::os::raw::c_int;
 use webkit::WebKitView;
 
+/// A pointer action that is forwarded into a web view.
+#[derive(Clone, Copy)]
+enum WebAction {
+    /// Click the element under the pointer.
+    Click,
+    /// Scroll the page by this many points (positive scrolls down).
+    Scroll(f32),
+}
+
 pub const DEFAULT_FONT: &str = "/usr/share/fonts/TTF/DejaVuSans.ttf";
 
 const BACKGROUND: Color = Color::RGB(255, 255, 255);
@@ -240,6 +249,26 @@ impl SdlBackend {
         Ok(())
     }
 
+    /// Sends a pointer action to the web view under (x, y), if that is what the pointer is over.
+    fn forward_to_webview(&self, tree: &ViewTree, x: f32, y: f32, action: WebAction) {
+        let Some(id) = tree.hit_test(x, y) else {
+            return;
+        };
+        let Ok(view) = tree.get(id) else {
+            return;
+        };
+        if !matches!(view.kind, ViewKind::WebView { .. }) {
+            return;
+        }
+        let (local_x, local_y) = (x - view.frame.x, y - view.frame.y);
+        if let Some(webview) = self.webviews.get(&id) {
+            match action {
+                WebAction::Click => webview.click(local_x, local_y),
+                WebAction::Scroll(dy) => webview.scroll_by(dy),
+            }
+        }
+    }
+
     /// Uploads a canvas's RGBA pixels and draws them scaled into `area`.
     /// The texture is reused across frames and recreated only when the size changes.
     fn draw_canvas(
@@ -351,8 +380,11 @@ impl Backend for SdlBackend {
                 // SAFETY: for MOUSEBUTTONUP the `button` union member is the active one.
                 let button = unsafe { raw.button };
                 if button.button == LEFT_BUTTON {
-                    if let Some(ev) = tree.pointer_up(button.x as f32, button.y as f32) {
+                    let (x, y) = (button.x as f32, button.y as f32);
+                    if let Some(ev) = tree.pointer_up(x, y) {
                         out.push(ev);
+                    } else {
+                        self.forward_to_webview(tree, x, y, WebAction::Click);
                     }
                 }
             } else if kind == KEY_DOWN || kind == KEY_UP {
@@ -390,7 +422,10 @@ impl Backend for SdlBackend {
                 // SAFETY: both pointers refer to valid local variables.
                 unsafe { sys::SDL_GetMouseState(&mut mx, &mut my) };
                 // Wheel up (positive y) scrolls content down, so the sign flips.
-                let _ = tree.scroll_at(mx as f32, my as f32, -(wheel.y as f32) * WHEEL_STEP);
+                let dy = -(wheel.y as f32) * WHEEL_STEP;
+                if !tree.scroll_at(mx as f32, my as f32, dy) {
+                    self.forward_to_webview(tree, mx as f32, my as f32, WebAction::Scroll(dy));
+                }
             }
         }
         out

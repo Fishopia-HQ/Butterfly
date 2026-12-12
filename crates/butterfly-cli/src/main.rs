@@ -140,10 +140,7 @@ fn toolchain_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
     }
 
     let mut lib_dirs: Vec<PathBuf> = Vec::new();
-    for candidate in [
-        format!("{home}/.local/lib"),
-        "/usr/local/lib".to_string(),
-    ] {
+    for candidate in [format!("{home}/.local/lib"), "/usr/local/lib".to_string()] {
         let dir = PathBuf::from(candidate);
         if dir.join("libncurses.so.6").exists() {
             lib_dirs.push(dir);
@@ -164,7 +161,10 @@ fn toolchain_env() -> Vec<(&'static str, String)> {
     };
     vec![
         ("PATH", join(&bin_dirs, std::env::var("PATH").ok())),
-        ("LD_LIBRARY_PATH", join(&lib_dirs, std::env::var("LD_LIBRARY_PATH").ok())),
+        (
+            "LD_LIBRARY_PATH",
+            join(&lib_dirs, std::env::var("LD_LIBRARY_PATH").ok()),
+        ),
     ]
 }
 
@@ -222,8 +222,8 @@ fn doctor() -> bool {
         swift_ok,
         "install Swift 6.3 or set BUTTERFLY_SWIFT_BIN to the folder that contains swiftc",
     );
-    let ncurses_ok = !lib_dirs.is_empty()
-        || Path::new("/usr/lib/x86_64-linux-gnu/libncurses.so.6").exists();
+    let ncurses_ok =
+        !lib_dirs.is_empty() || Path::new("/usr/lib/x86_64-linux-gnu/libncurses.so.6").exists();
     report(
         "libncurses (needed by swiftc)",
         ncurses_ok,
@@ -244,12 +244,14 @@ fn doctor() -> bool {
     }
 
     let font = "/usr/share/fonts/TTF/DejaVuSans.ttf";
-    report(font, Path::new(font).exists(), "sudo apt install fonts-dejavu-core");
+    report(
+        font,
+        Path::new(font).exists(),
+        "sudo apt install fonts-dejavu-core",
+    );
 
     all_ok
 }
-
-
 
 /// Link flags for SDL2 and SDL2_ttf, from pkg-config.
 fn sdl_link_flags() -> Result<Vec<String>, Box<dyn Error>> {

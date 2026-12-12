@@ -1,0 +1,5 @@
+[app]
+name = "Foundation Demo"
+bundle_id = "dev.butterfly.foundation"
+version = "0.1.0"
+entry = "src/main.swift"
