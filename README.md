@@ -4,7 +4,9 @@ A Linux-first compatibility layer for **source-based** iOS-style apps. You write
 obtain an app as a folder of Swift or C sources with a `butterfly.toml` manifest,
 and Butterfly builds it against a UIKit-style API implemented in Rust.
 
-Butterfly does not run App Store (`.ipa`, FairPlay-encrypted) binaries.
+Butterfly builds Swift source apps for Linux. It does not yet execute iOS binaries
+from `.ipa` archives; IPA inspection and Mach-O metadata parsing are the first
+steps toward evaluating binary compatibility.
 
 ## Layout
 
@@ -12,6 +14,7 @@ Butterfly does not run App Store (`.ipa`, FairPlay-encrypted) binaries.
 crates/
   butterfly-core/   Rust: view tree, layout, backend trait
   butterfly-abi/    Rust: C ABI (cdylib/staticlib) + include/butterfly.h
+  butterfly-macho/  Rust: safe 64-bit Mach-O/FAT metadata parser
   butterfly-cli/    Rust: `butterfly` command (check, preview, build, run)
 sdk/
   ButterflyKit/     Swift package: ButterflyKit API, `UIKit`, and `WebKit` compatibility modules
@@ -20,6 +23,7 @@ apps/
   tables/           Table-view demo
   tictactoe/        Playable button-based game demo
   webkit/           Embedded WebKitGTK demo
+  foundation/       Foundation run-loop and timer demo
 ```
 
 ## Build and test
@@ -45,6 +49,7 @@ cargo run -p butterfly-cli -- preview apps/hello
 cargo run -p butterfly-cli -- run apps/hello
 cargo run -p butterfly-cli -- run apps/tictactoe
 cargo run -p butterfly-cli -- run apps/webkit
+cargo run -p butterfly-cli -- ipa inspect path/to/App.ipa
 ```
 
 `butterfly run <app-dir>` builds and launches the app. Add `--build-only` to
@@ -82,8 +87,12 @@ entry = "src/main.swift"
   types; QuartzCore layers/animations/display-link types; ImageIO/AVFoundation;
   CoreMotion/CoreLocation; and Metal/OpenGLES API declarations. These are source
   compatibility surfaces, not binary-compatible Apple framework implementations.
+- Done: `butterfly ipa inspect <file.ipa>` reads bundle identity and executable
+  metadata from XML or binary plists, then reports architectures, file types,
+  linked dylibs, and encryption markers using the safe `butterfly-macho` parser.
+  Inspection is read-only and does not extract or execute the app.
 - Not implemented: Objective-C ABI binaries, `libobjc.A.dylib`, Swift `.dylib`
-  binaries, encrypted `.ipa` payload execution, nib/storyboard archive decoding,
+  binaries, iOS `.ipa` execution, nib/storyboard archive decoding,
   real Metal/OpenGLES GPU execution, and hardware sensor/media backends.
 - Verified: core tests pass (`cargo test --workspace`). Building Swift apps requires
   `swiftc` on `PATH`.

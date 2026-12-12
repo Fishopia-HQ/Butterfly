@@ -4,11 +4,15 @@
 //!   butterfly preview <app-dir>              lay out the demo screen and print it as text
 //!   butterfly build <app-dir>                compile an app to build/<name>/<name>
 //!   butterfly run <app-dir> [--build-only]   build the app, then launch it
+//!   butterfly ipa inspect <file.ipa>         inspect an IPA without executing it
 //!
 //! Building needs `swiftc` on PATH, plus SDL2 and SDL2_ttf visible to pkg-config.
 
+mod ipa;
+
 use butterfly_core::{Backend, Rect, TextBackend, ViewKind, ViewTree};
 use serde::Deserialize;
+use std::collections::{BTreeSet, HashSet};
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs;
@@ -16,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
 const USAGE: &str =
-    "usage: butterfly <check|preview|build|run> <app-dir> [--build-only]\n       butterfly doctor";
+    "usage: butterfly <check|preview|build|run> <app-dir> [--build-only]\n       butterfly ipa inspect <file.ipa> [--imports]\n       butterfly doctor";
 
 #[derive(Debug, Deserialize)]
 struct Manifest {
@@ -140,10 +144,7 @@ fn toolchain_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
     }
 
     let mut lib_dirs: Vec<PathBuf> = Vec::new();
-    for candidate in [
-        format!("{home}/.local/lib"),
-        "/usr/local/lib".to_string(),
-    ] {
+    for candidate in [format!("{home}/.local/lib"), "/usr/local/lib".to_string()] {
         let dir = PathBuf::from(candidate);
         if dir.join("libncurses.so.6").exists() {
             lib_dirs.push(dir);
@@ -164,7 +165,10 @@ fn toolchain_env() -> Vec<(&'static str, String)> {
     };
     vec![
         ("PATH", join(&bin_dirs, std::env::var("PATH").ok())),
-        ("LD_LIBRARY_PATH", join(&lib_dirs, std::env::var("LD_LIBRARY_PATH").ok())),
+        (
+            "LD_LIBRARY_PATH",
+            join(&lib_dirs, std::env::var("LD_LIBRARY_PATH").ok()),
+        ),
     ]
 }
 
@@ -218,12 +222,12 @@ fn doctor() -> bool {
         _ => String::new(),
     };
     report(
-        &format!("swiftc {swift_detail}").trim_end().to_string(),
+        format!("swiftc {swift_detail}").trim_end(),
         swift_ok,
         "install Swift 6.3 or set BUTTERFLY_SWIFT_BIN to the folder that contains swiftc",
     );
-    let ncurses_ok = !lib_dirs.is_empty()
-        || Path::new("/usr/lib/x86_64-linux-gnu/libncurses.so.6").exists();
+    let ncurses_ok =
+        !lib_dirs.is_empty() || Path::new("/usr/lib/x86_64-linux-gnu/libncurses.so.6").exists();
     report(
         "libncurses (needed by swiftc)",
         ncurses_ok,
@@ -244,12 +248,14 @@ fn doctor() -> bool {
     }
 
     let font = "/usr/share/fonts/TTF/DejaVuSans.ttf";
-    report(font, Path::new(font).exists(), "sudo apt install fonts-dejavu-core");
+    report(
+        font,
+        Path::new(font).exists(),
+        "sudo apt install fonts-dejavu-core",
+    );
 
     all_ok
 }
-
-
 
 /// Link flags for SDL2 and SDL2_ttf, from pkg-config.
 fn sdl_link_flags() -> Result<Vec<String>, Box<dyn Error>> {
@@ -411,6 +417,23 @@ fn build_app(app_dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
 
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("ipa") {
+        let show_imports = args.iter().any(|a| a == "--imports");
+        let positional: Vec<&String> = args
+            .iter()
+            .skip(1)
+            .filter(|a| a.as_str() != "--imports")
+            .collect();
+        match positional.as_slice() {
+            [cmd, file] if cmd.as_str() == "inspect" => {
+                return inspect_ipa(&PathBuf::from(file), show_imports);
+            }
+            _ => {
+                eprintln!("usage: butterfly ipa inspect <file.ipa> [--imports]");
+                process::exit(2);
+            }
+        }
+    }
     if args.first().map(String::as_str) == Some("doctor") {
         process::exit(if doctor() { 0 } else { 1 });
     }
@@ -455,6 +478,139 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+fn inspect_ipa(path: &Path, show_imports: bool) -> Result<(), Box<dyn Error>> {
+    let metadata = ipa::inspect_file(path)?;
+    println!("Bundle ID: {}", metadata.bundle_identifier);
+    if let Some(name) = &metadata.app_name {
+        println!("App name: {name}");
+    }
+    if let Some(version) = &metadata.version {
+        println!("Version: {version}");
+    }
+    if let Some(build) = &metadata.build_version {
+        println!("Build: {build}");
+    }
+    println!("Executable: {}", metadata.executable_path);
+    let implemented = if show_imports {
+        implemented_names()?
+    } else {
+        HashSet::new()
+    };
+    match butterfly_macho::parse(&metadata.executable_bytes) {
+        Ok(binary) => {
+            for (index, slice) in binary.slices.iter().enumerate() {
+                println!("Mach-O slice {}:", index + 1);
+                println!("  architecture: {:?}", slice.architecture);
+                println!("  file type: {:?}", slice.file_type);
+                println!(
+                    "  encrypted: {}",
+                    if slice.is_encrypted() { "yes" } else { "no" }
+                );
+                println!("  dylibs: {}", slice.dylibs.join(", "));
+                if show_imports {
+                    print_imports(&slice.imports, &implemented);
+                }
+            }
+        }
+        Err(error) => println!("Mach-O metadata: unavailable ({error})"),
+    }
+    println!("Static inspection only; the app was not extracted or executed.");
+    Ok(())
+}
+
+/// Class and type names declared as public in ButterflyKit's Swift sources.
+fn implemented_names() -> Result<HashSet<String>, Box<dyn Error>> {
+    let dir = repo_root()?.join("sdk/ButterflyKit/Sources/ButterflyKit");
+    let mut names = HashSet::new();
+    for entry in fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(OsStr::to_str) != Some("swift") {
+            continue;
+        }
+        for line in fs::read_to_string(&path)?.lines() {
+            let trimmed = line.trim_start();
+            if !(trimmed.starts_with("public ") || trimmed.starts_with("open ")) {
+                continue;
+            }
+            let words: Vec<&str> = trimmed.split_whitespace().collect();
+            let Some(pos) = words
+                .iter()
+                .position(|w| matches!(*w, "class" | "struct" | "enum" | "protocol"))
+            else {
+                continue;
+            };
+            if let Some(word) = words.get(pos + 1) {
+                let name: String = word
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    names.insert(name);
+                }
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn is_objc_runtime_symbol(name: &str) -> bool {
+    const PREFIXES: [&str; 7] = [
+        "_objc_", "_class_", "_object_", "_method_", "_sel_", "_protocol_", "_property_",
+    ];
+    PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// Prints imports grouped by kind, marking the Objective-C classes ButterflyKit declares.
+fn print_imports(imports: &[String], implemented: &HashSet<String>) {
+    let mut classes = BTreeSet::new();
+    let mut runtime = BTreeSet::new();
+    let mut other = BTreeSet::new();
+    for name in imports {
+        if let Some(class) = name.strip_prefix("_OBJC_CLASS_$_") {
+            classes.insert(class.to_string());
+        } else if name.starts_with("_OBJC_METACLASS_$_") {
+            // Metaclass references follow their class; listed with the class.
+        } else if is_objc_runtime_symbol(name) {
+            runtime.insert(name.clone());
+        } else {
+            other.insert(name.clone());
+        }
+    }
+
+    let (have, lack): (Vec<&String>, Vec<&String>) =
+        classes.iter().partition(|c| implemented.contains(c.as_str()));
+    println!("  imports: {} external symbols", imports.len());
+    println!(
+        "    Objective-C classes: {} ({} declared in ButterflyKit)",
+        classes.len(),
+        have.len()
+    );
+    if !have.is_empty() {
+        println!("      declared: {}", join(&have));
+    }
+    if !lack.is_empty() {
+        println!("      missing: {}", join(&lack));
+    }
+    println!("    Objective-C runtime functions: {} (none declared)", runtime.len());
+    println!(
+        "      {}",
+        runtime.iter().cloned().collect::<Vec<_>>().join(", ")
+    );
+    println!("    other symbols: {} (none declared)", other.len());
+    println!(
+        "      {}",
+        other.iter().cloned().collect::<Vec<_>>().join(", ")
+    );
+}
+
+fn join(items: &[&String]) -> String {
+    items
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn main() {
