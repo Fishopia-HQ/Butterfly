@@ -133,6 +133,19 @@ pub struct RunReport {
     pub final_pc: u64,
     /// The value in x0 when execution stopped.
     pub return_value: u64,
+    /// Every Objective-C message the app sent, in order. Class messages read `Class selector`;
+    /// instance messages read `Class -selector`.
+    pub messages: Vec<String>,
+    /// The view tree the app built, rooted at the first window's controller view.
+    pub screen: Option<ScreenNode>,
+}
+
+/// One view in the app's screen: its UIKit class, its text if it has any, and its children.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenNode {
+    pub class: String,
+    pub text: Option<String>,
+    pub children: Vec<ScreenNode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,11 +179,13 @@ pub struct Machine {
     stubs: HashMap<u64, String>,
     host: HashMap<&'static str, HostFn>,
     host_calls: Vec<String>,
+    messages: Vec<String>,
     stop: Option<Stop>,
     runtime: Runtime,
     data_next: u64,
     singletons: HashMap<u64, u64>,
     window_roots: HashMap<u64, u64>,
+    view_texts: HashMap<u64, String>,
     controller_views: HashMap<u64, u64>,
     view_children: HashMap<u64, Vec<u64>>,
     arrays: HashMap<u64, Vec<u64>>,
@@ -189,11 +204,13 @@ impl Machine {
             stubs: HashMap::new(),
             host: HashMap::new(),
             host_calls: Vec::new(),
+            messages: Vec::new(),
             stop: None,
             runtime: Runtime::default(),
             data_next: DATA_BASE,
             singletons: HashMap::new(),
             window_roots: HashMap::new(),
+            view_texts: HashMap::new(),
             controller_views: HashMap::new(),
             view_children: HashMap::new(),
             arrays: HashMap::new(),
@@ -416,6 +433,17 @@ impl Machine {
         }
         let selector = self.read_cstring(selector_pointer)?;
         let receiver_is_class = self.runtime.class_name(receiver).is_some();
+        let owner = if receiver_is_class {
+            self.runtime.class_name(receiver).unwrap_or("?").to_string()
+        } else {
+            self.runtime
+                .instance_class(receiver)
+                .and_then(|class| self.runtime.class_name(class))
+                .unwrap_or("?")
+                .to_string()
+        };
+        let marker = if receiver_is_class { "" } else { "-" };
+        self.messages.push(format!("{owner} {marker}{selector}"));
         let class_address = if receiver_is_class {
             receiver
         } else if let Some(class_address) = self.runtime.instance_class(receiver) {
@@ -525,6 +553,7 @@ impl Machine {
                     | "buttonWithType:"
                     | "array"
                     | "arrayWithObject:"
+                    | "arrayWithObjects:"
                     | "arrayWithCapacity:"
                     | "dictionary"
                     | "dictionaryWithCapacity:"
@@ -540,11 +569,27 @@ impl Machine {
             let object = self.allocate_instance(receiver)?;
             if matches!(
                 selector.as_str(),
-                "array" | "arrayWithObject:" | "arrayWithCapacity:"
+                "array" | "arrayWithObject:" | "arrayWithObjects:" | "arrayWithCapacity:"
             ) {
                 let mut values = Vec::new();
                 if selector == "arrayWithObject:" {
                     values.push(self.arg(2)?);
+                }
+                if selector == "arrayWithObjects:" {
+                    // Apple's arm64 ABI passes the first variadic object in x2 and the
+                    // rest on the stack, starting at SP, ending at a nil entry.
+                    let first = self.arg(2)?;
+                    if first != 0 {
+                        values.push(first);
+                        let sp = self.reg(sys::REG_SP)?;
+                        for index in 0..256u64 {
+                            let value = self.read_u64(sp + 8 * index)?;
+                            if value == 0 {
+                                break;
+                            }
+                            values.push(value);
+                        }
+                    }
                 }
                 self.arrays.insert(object, values);
             } else if matches!(selector.as_str(), "dictionary" | "dictionaryWithCapacity:") {
@@ -597,6 +642,18 @@ impl Machine {
                 return Ok(view);
             }
         }
+        // CGColorRef is only handed to layer setters, which are no-ops, so the color object stands in.
+        if !receiver_is_class && selector == "CGColor" {
+            return Ok(receiver);
+        }
+        // Layer properties are only set, never drawn, so a view stands in for its layer.
+        if !receiver_is_class && selector == "layer" {
+            return Ok(receiver);
+        }
+        // Core Animation factories return a new layer object each time.
+        if receiver_is_class && selector == "layer" {
+            return self.allocate_instance(receiver);
+        }
         if receiver_is_class
             && matches!(
                 selector.as_str(),
@@ -622,6 +679,8 @@ impl Machine {
             selector.as_str(),
             "addSubview:"
                 | "insertSubview:atIndex:"
+                | "insertSublayer:atIndex:"
+                | "addSublayer:"
                 | "removeFromSuperview"
                 | "bringSubviewToFront:"
                 | "sendSubviewToBack:"
@@ -646,6 +705,12 @@ impl Machine {
                 let child = self.arg(2)?;
                 self.view_children.entry(receiver).or_default().push(child);
             }
+            if !receiver_is_class && (selector == "setText:" || selector == "setTitle:forState:") {
+                // The text is a CoreFoundation string; anything else simply has no text.
+                if let Ok(text) = self.read_cfstring(self.arg(2)?) {
+                    self.view_texts.insert(receiver, text);
+                }
+            }
             if selector == "makeKeyAndVisible" {
                 if let Some(root) = self.window_roots.get(&receiver).copied() {
                     if let Some(class_address) = self.runtime.instance_class(root) {
@@ -668,6 +733,11 @@ impl Machine {
         ) {
             self.set_reg(sys::REG_X0 + 1, 0)?;
             return Ok(0);
+        }
+        // CoreFoundation string constants (__CFString) keep their length at offset 24.
+        // They have no class object we track, so length is read from that field.
+        if selector == "length" && self.runtime.class_name(class_address).is_none() {
+            return self.read_u64(receiver + 24);
         }
         Err(EmuError::Unsupported(format!(
             "Objective-C message {class_name} {selector} is not implemented"
@@ -724,6 +794,35 @@ impl Machine {
             unsafe { sys::uc_mem_read(self.uc, address, out.as_mut_ptr() as *mut c_void, len) };
         check("uc_mem_read", err)?;
         Ok(out)
+    }
+
+    /// The view tree the app built, starting at the first window's root controller view.
+    pub fn screen(&self) -> Option<ScreenNode> {
+        let controller = *self.window_roots.values().next()?;
+        let view = *self.controller_views.get(&controller)?;
+        Some(self.screen_node(view, 0))
+    }
+
+    fn screen_node(&self, view: u64, depth: usize) -> ScreenNode {
+        let class = self
+            .runtime
+            .instance_class(view)
+            .and_then(|class| self.runtime.class_name(class))
+            .unwrap_or("UIView")
+            .to_string();
+        let children = if depth < 64 {
+            self.view_children
+                .get(&view)
+                .map(|items| items.iter().map(|child| self.screen_node(*child, depth + 1)).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        ScreenNode {
+            class,
+            text: self.view_texts.get(&view).cloned(),
+            children,
+        }
     }
 
     fn stop_emulation(&mut self) {
@@ -909,6 +1008,8 @@ pub fn run(
         host_calls: std::mem::take(&mut machine.host_calls),
         final_pc,
         return_value,
+        messages: std::mem::take(&mut machine.messages),
+        screen: machine.screen(),
     })
 }
 

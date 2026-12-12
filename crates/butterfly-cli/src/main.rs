@@ -420,10 +420,11 @@ fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("ipa") {
         let show_imports = args.iter().any(|a| a == "--imports");
+        let show = args.iter().any(|a| a == "--show");
         let positional: Vec<&String> = args
             .iter()
             .skip(1)
-            .filter(|a| a.as_str() != "--imports")
+            .filter(|a| a.as_str() != "--imports" && a.as_str() != "--show")
             .collect();
         match positional.as_slice() {
             [cmd, file] if cmd.as_str() == "inspect" => {
@@ -433,7 +434,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 return load_ipa(&PathBuf::from(file));
             }
             [cmd, file] if cmd.as_str() == "run" => {
-                return run_ipa(&PathBuf::from(file));
+                return run_ipa(&PathBuf::from(file), show);
             }
             _ => {
                 eprintln!("usage: butterfly ipa inspect <file.ipa> [--imports] | load <file.ipa> | run <file.ipa>");
@@ -668,7 +669,7 @@ fn load_ipa(path: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 /// Maps the app and runs it on the emulator. Imports without host code stop the run.
-fn run_ipa(path: &Path) -> Result<(), Box<dyn Error>> {
+fn run_ipa(path: &Path, show: bool) -> Result<(), Box<dyn Error>> {
     let metadata = ipa::inspect_file(path)?;
     let options = butterfly_macho::loader::LoadOptions::default();
     let image = butterfly_macho::loader::map_arm64(&metadata.executable_bytes, &options)
@@ -704,7 +705,84 @@ fn run_ipa(path: &Path) -> Result<(), Box<dyn Error>> {
         }
     );
     println!("Final PC: 0x{:x}", report.final_pc);
+    if show {
+        match &report.screen {
+            Some(screen) => {
+                print_screen(screen, 0);
+                show_screen(screen)?
+            }
+            None => println!("The app built no window to show."),
+        }
+    }
+    if !report.messages.is_empty() {
+        println!("Messages sent: {}", report.messages.len());
+        let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        for message in &report.messages {
+            *counts.entry(message.as_str()).or_insert(0) += 1;
+        }
+        for (message, count) in &counts {
+            println!("  {count:>4}x {message}");
+        }
+    }
     Ok(())
+}
+
+/// Prints the app's screen as an indented tree.
+fn print_screen(node: &butterfly_emu::ScreenNode, depth: usize) {
+    let indent = "  ".repeat(depth);
+    match &node.text {
+        Some(text) => println!("{indent}{} {:?}", node.class, text),
+        None => println!("{indent}{}", node.class),
+    }
+    for child in &node.children {
+        print_screen(child, depth + 1);
+    }
+}
+
+/// Converts the app's screen into a core view tree and shows it in a window until closed.
+fn show_screen(screen: &butterfly_emu::ScreenNode) -> Result<(), Box<dyn Error>> {
+    use butterfly_core::{Backend, Event, Rect, ViewId, ViewKind, ViewTree};
+
+    fn build(tree: &mut ViewTree, node: &butterfly_emu::ScreenNode) -> Result<ViewId, Box<dyn Error>> {
+        let text = node.text.clone().unwrap_or_default();
+        let kind = match node.class.as_str() {
+            "UILabel" => ViewKind::Label { text },
+            "UIButton" => ViewKind::Button { title: text },
+            _ => ViewKind::Container,
+        };
+        let id = tree.create(kind);
+        for child in &node.children {
+            let child = build(tree, child)?;
+            tree.add_subview(id, child)?;
+        }
+        Ok(id)
+    }
+
+    const WIDTH: u32 = 390;
+    const HEIGHT: u32 = 844;
+    let mut tree = ViewTree::new();
+    let root = build(&mut tree, screen)?;
+    tree.set_root(root)?;
+    let bounds = Rect { x: 0.0, y: 0.0, width: WIDTH as f32, height: HEIGHT as f32 };
+    let mut backend = butterfly_sdl::SdlBackend::new(
+        "Butterfly",
+        WIDTH,
+        HEIGHT,
+        butterfly_sdl::DEFAULT_FONT,
+        18,
+    )?;
+    loop {
+        tree.layout(bounds)?;
+        backend.present(&tree)?;
+        for event in backend.poll_events(&mut tree) {
+            match event {
+                Event::Quit => return Ok(()),
+                Event::Tap(id) => println!("Tapped view {}", id.0),
+                Event::Select { view, row } => println!("Selected row {row} in view {}", view.0),
+                _ => {}
+            }
+        }
+    }
 }
 
 fn main() {

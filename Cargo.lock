@@ -44,6 +44,7 @@ dependencies = [
  "butterfly-core",
  "butterfly-emu",
  "butterfly-macho",
+ "butterfly-sdl",
  "serde",
  "toml",
  "zip",
