@@ -1011,6 +1011,19 @@ pub fn start(
     host: HashMap<&'static str, HostFn>,
     limits: Limits,
 ) -> Result<(Session, RunReport), EmuError> {
+    start_with_frameworks(image, stubs, host, limits, &[])
+}
+
+/// Like `start`, and also maps embedded frameworks. Each framework is an image already
+/// mapped at its own load address; the app's imports that name a framework export were
+/// bound to that export when the app was loaded, so calls to them run framework code.
+pub fn start_with_frameworks(
+    image: &LoadedImage,
+    stubs: &[ImportStub],
+    host: HashMap<&'static str, HostFn>,
+    limits: Limits,
+    frameworks: &[LoadedImage],
+) -> Result<(Session, RunReport), EmuError> {
     let entry = image
         .entry_address
         .ok_or_else(|| EmuError::Image("the image has no entry point".into()))?;
@@ -1022,6 +1035,11 @@ pub fn start(
     let image_size = round_up(image.memory.len() as u64);
     machine.map(image.load_base, image_size)?;
     machine.write_mem(image.load_base, &image.memory)?;
+    for framework in frameworks {
+        let size = round_up(framework.memory.len() as u64);
+        machine.map(framework.load_base, size)?;
+        machine.write_mem(framework.load_base, &framework.memory)?;
+    }
     machine.prepare_runtime(image)?;
 
     // Import stubs: one trap instruction per slot, under a code hook.

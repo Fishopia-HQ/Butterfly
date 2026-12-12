@@ -57,6 +57,8 @@ pub struct LoadOptions {
     pub max_image_size: usize,
     /// Imports already backed by host-controlled implementations.
     pub resolved_symbols: HashMap<String, u64>,
+    /// Also accept dynamic libraries (MH_DYLIB), as embedded frameworks are.
+    pub allow_dylib: bool,
 }
 
 impl Default for LoadOptions {
@@ -66,6 +68,7 @@ impl Default for LoadOptions {
             stub_base: 0x0000_7000_0000_0000,
             max_image_size: DEFAULT_MAX_IMAGE_SIZE,
             resolved_symbols: HashMap::new(),
+            allow_dylib: false,
         }
     }
 }
@@ -177,7 +180,7 @@ pub fn map_arm64(bytes: &[u8], options: &LoadOptions) -> Result<LoadedImage, Loa
         let cryptid = slice.encryption.map_or(0, |info| info.cryptid);
         return Err(LoadError::Encrypted { cryptid });
     }
-    if slice.file_type != FileType::Execute {
+    if slice.file_type != FileType::Execute && !(options.allow_dylib && slice.file_type == FileType::Dylib) {
         return Err(LoadError::Unsupported(
             "only MH_EXECUTE application images are mapped",
         ));

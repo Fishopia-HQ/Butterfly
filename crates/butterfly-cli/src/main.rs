@@ -713,18 +713,25 @@ fn run_ipa(
     type_text: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
     let metadata = ipa::inspect_file(path)?;
-    let options = butterfly_macho::loader::LoadOptions::default();
+    // Frameworks load first, so the app's imports can be bound to their exports.
+    let (frameworks, resolved) = load_frameworks(path)?;
+    let options = butterfly_macho::loader::LoadOptions {
+        resolved_symbols: resolved,
+        ..butterfly_macho::loader::LoadOptions::default()
+    };
     let image = butterfly_macho::loader::map_arm64(&metadata.executable_bytes, &options)
         .map_err(|e| format!("cannot load image: {e}"))?;
-    let (mut session, report) = butterfly_emu::start(
+    let (mut session, report) = butterfly_emu::start_with_frameworks(
         &image,
         &image.stubs,
         butterfly_emu::host::default_host(),
         butterfly_emu::Limits::default(),
+        &frameworks,
     )
     .map_err(|e| format!("{e}"))?;
 
     println!("Executable: {}", metadata.executable_path);
+    println!("Frameworks mapped: {}", frameworks.len());
     match &report.stop {
         butterfly_emu::Stop::Returned => println!("Stopped: the entry point returned"),
         butterfly_emu::Stop::UnimplementedImport { symbol, stub, caller } => println!(
@@ -1037,6 +1044,51 @@ fn report_frameworks(path: &Path, unresolved: &[String]) -> Result<(), Box<dyn E
         }
     }
     Ok(())
+}
+
+/// Framework images are placed here, well clear of the app's own address regions.
+const FRAMEWORK_BASE: u64 = 0x0000_4000_0000_0000;
+const FRAMEWORK_SPACING: u64 = 0x0100_0000;
+
+/// The exports of a Mach-O binary, read from its export trie.
+fn framework_exports(bytes: &[u8]) -> Result<Vec<butterfly_macho::exports::Export>, Box<dyn Error>> {
+    let binary = butterfly_macho::parse(bytes).map_err(|e| format!("cannot parse framework: {e}"))?;
+    let Some(slice) = binary.slices.first() else {
+        return Ok(Vec::new());
+    };
+    let trie = slice
+        .exports_trie
+        .and_then(|(offset, size)| bytes.get(offset as usize..offset as usize + size as usize))
+        .unwrap_or(&[]);
+    Ok(butterfly_macho::exports::decode(trie).map_err(|e| format!("export trie: {e}"))?)
+}
+
+/// Maps each embedded framework at its own address. Returns the images and the absolute
+/// address of every regular export, keyed by symbol name.
+fn load_frameworks(
+    path: &Path,
+) -> Result<(Vec<butterfly_macho::loader::LoadedImage>, std::collections::HashMap<String, u64>), Box<dyn Error>> {
+    let mut images = Vec::new();
+    let mut resolved = std::collections::HashMap::new();
+    for (index, (name, bytes)) in ipa::embedded_frameworks(path)?.into_iter().enumerate() {
+        let options = butterfly_macho::loader::LoadOptions {
+            load_address: Some(FRAMEWORK_BASE + index as u64 * FRAMEWORK_SPACING),
+            allow_dylib: true,
+            ..butterfly_macho::loader::LoadOptions::default()
+        };
+        let image = butterfly_macho::loader::map_arm64(&bytes, &options)
+            .map_err(|e| format!("cannot load {name}: {e}"))?;
+        for export in framework_exports(&bytes)? {
+            if let butterfly_macho::exports::ExportKind::Regular { address } = export.kind {
+                let absolute = image
+                    .load_base
+                    .wrapping_add(address.wrapping_sub(image.preferred_base));
+                resolved.entry(export.name).or_insert(absolute);
+            }
+        }
+        images.push(image);
+    }
+    Ok((images, resolved))
 }
 
 fn main() {
