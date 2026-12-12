@@ -2,31 +2,9 @@
 
 A Linux-first compatibility layer for **source-based** iOS-style apps. You write or
 obtain an app as a folder of Swift or C sources with a `butterfly.toml` manifest,
-and Butterfly builds it against a UIKit-style API implemented in Rust.
+and Butterfly builds it against a UIKit-style API implemented in Rust and Swift.
 
-Butterfly builds Swift source apps for Linux. It does not yet execute iOS binaries
-from `.ipa` archives; IPA inspection and Mach-O metadata parsing are the first
-steps toward evaluating binary compatibility. The Mach-O loader currently maps
-unencrypted arm64 application images and applies classic dyld pointer fixups into
-a non-executable buffer; it does not run the app.
-
-## Layout
-
-```
-crates/
-  butterfly-core/   Rust: view tree, layout, backend trait
-  butterfly-abi/    Rust: C ABI (cdylib/staticlib) + include/butterfly.h
-  butterfly-macho/  Rust: safe 64-bit Mach-O/FAT parser and static arm64 mapper
-  butterfly-cli/    Rust: `butterfly` command (check, preview, build, run)
-sdk/
-  ButterflyKit/     Swift package: ButterflyKit API, `UIKit`, and `WebKit` compatibility modules
-apps/
-  hello/            Example app: butterfly.toml + src/main.swift
-  tables/           Table-view demo
-  tictactoe/        Playable button-based game demo
-  webkit/           Embedded WebKitGTK demo
-  foundation/       Foundation run-loop, timer, GCD, notification, and sandbox demo
-```
+Butterfly is on early verison so .ipa in unsupported , only swift apps supported
 
 ## Build and test
 
