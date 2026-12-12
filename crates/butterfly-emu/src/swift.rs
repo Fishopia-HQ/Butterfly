@@ -46,6 +46,20 @@ pub(crate) fn register(host: &mut HashMap<&'static str, HostFn>) {
     host.insert("_swift_unownedRelease", release);
     host.insert("_swift_unownedRetainStrong", retain);
     host.insert("_swift_stdlib_random", stdlib_random);
+    host.insert("_swift_errorRetain", retain);
+    host.insert("_swift_errorRelease", release);
+    host.insert("_swift_initStaticObject", init_object);
+    host.insert("_swift_initStackObject", init_object);
+    host.insert("_swift_task_alloc", slow_alloc);
+    host.insert("_swift_task_dealloc", zero);
+    host.insert("_swift_coroFrameAlloc", slow_alloc);
+    host.insert("_swift_defaultActor_initialize", zero);
+    host.insert("_swift_defaultActor_destroy", zero);
+    host.insert("_swift_defaultActor_deallocate", zero);
+    host.insert("_swift_isEscapingClosureAtFileLocation", zero);
+    host.insert("_swift_unexpectedError", unexpected_error);
+    host.insert("_swift_deletedMethodError", deleted_method_error);
+    host.insert("_swift_deletedAsyncMethodErrorTu", deleted_method_error);
     host.insert("_swift_beginAccess", zero);
     host.insert("_swift_endAccess", zero);
     host.insert("_swift_willThrow", zero);
@@ -260,4 +274,26 @@ fn stdlib_random(machine: &mut Machine) -> Result<u64, EmuError> {
     }
     machine.write_bytes(buffer, &bytes)?;
     Ok(0)
+}
+
+/// `HeapObject *swift_initStaticObject(const void *metadata, HeapObject *object)` and
+/// `swift_initStackObject`: sets up an object that lives outside the heap. Its count is
+/// set high so that retains and releases never reach zero.
+fn init_object(machine: &mut Machine) -> Result<u64, EmuError> {
+    const IMMORTAL_COUNT: u64 = 1 << 40;
+    let metadata = machine.arg(0)?;
+    let object = machine.arg(1)?;
+    machine.write_u64(object, metadata)?;
+    machine.write_u64(object + COUNT_OFFSET, IMMORTAL_COUNT)?;
+    Ok(object)
+}
+
+/// `void swift_unexpectedError(...)`: the runtime reached a state it cannot continue from.
+fn unexpected_error(_: &mut Machine) -> Result<u64, EmuError> {
+    Err(EmuError::Unsupported("the Swift runtime reported an unexpected error".into()))
+}
+
+/// Called when code reaches a method the compiler marked as deleted.
+fn deleted_method_error(_: &mut Machine) -> Result<u64, EmuError> {
+    Err(EmuError::Unsupported("the app called a deleted Swift method".into()))
 }

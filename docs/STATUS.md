@@ -97,8 +97,10 @@ entry points it calls are being implemented in `crates/butterfly-emu/src/swift.r
   SwiftUI window needs a SwiftUI layer of our own.
 - Also done: boxes, buffers, dynamic object type, weak and unowned references (no clearing
   on free, since memory is never freed), and `swift_stdlib_random` (fixed seed, not secure).
-- Coverage: 38 of the 142 Swift runtime functions Feather imports.
-- Not done (104): metadata layout and generic metadata, dynamic casts, key paths, async
+- Coverage: 52 of the 142 Swift runtime functions Feather imports. Also done: error
+  retain and release, static and stack objects, task and coroutine allocation,
+  default-actor hooks, and traps for unexpected states that report a clear fault.
+- Not done (90): metadata layout and generic metadata, dynamic casts, key paths, async
   tasks and task groups, array element operations, and typed errors. These need the
   metadata layout first, so they stop with a clear "unimplemented import" message.
 
