@@ -113,3 +113,7 @@ entry = "src/main.swift"
 ## License
 
 MIT OR Apache-2.0.
+
+## Status
+
+What works, what is stubbed, and what is next are in [docs/STATUS.md](docs/STATUS.md).
