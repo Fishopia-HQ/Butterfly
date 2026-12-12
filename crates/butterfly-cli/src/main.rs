@@ -5,6 +5,7 @@
 //!   butterfly build <app-dir>                compile an app to build/<name>/<name>
 //!   butterfly run <app-dir> [--build-only]   build the app, then launch it
 //!   butterfly ipa inspect <file.ipa>         inspect an IPA without executing it
+//!   butterfly ipa load <file.ipa>            statically map an arm64 image; never execute it
 //!
 //! Building needs `swiftc` on PATH, plus SDL2 and SDL2_ttf visible to pkg-config.
 
@@ -20,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
 const USAGE: &str =
-    "usage: butterfly <check|preview|build|run> <app-dir> [--build-only]\n       butterfly ipa inspect <file.ipa> [--imports]\n       butterfly doctor";
+    "usage: butterfly <check|preview|build|run> <app-dir> [--build-only]\n       butterfly ipa inspect <file.ipa> [--imports]\n       butterfly ipa load <file.ipa>\n       butterfly doctor";
 
 #[derive(Debug, Deserialize)]
 struct Manifest {
@@ -428,8 +429,11 @@ fn run() -> Result<(), Box<dyn Error>> {
             [cmd, file] if cmd.as_str() == "inspect" => {
                 return inspect_ipa(&PathBuf::from(file), show_imports);
             }
+            [cmd, file] if cmd.as_str() == "load" => {
+                return load_ipa(&PathBuf::from(file));
+            }
             _ => {
-                eprintln!("usage: butterfly ipa inspect <file.ipa> [--imports]");
+                eprintln!("usage: butterfly ipa inspect <file.ipa> [--imports] | butterfly ipa load <file.ipa>");
                 process::exit(2);
             }
         }
@@ -557,7 +561,13 @@ fn implemented_names() -> Result<HashSet<String>, Box<dyn Error>> {
 
 fn is_objc_runtime_symbol(name: &str) -> bool {
     const PREFIXES: [&str; 7] = [
-        "_objc_", "_class_", "_object_", "_method_", "_sel_", "_protocol_", "_property_",
+        "_objc_",
+        "_class_",
+        "_object_",
+        "_method_",
+        "_sel_",
+        "_protocol_",
+        "_property_",
     ];
     PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
@@ -579,8 +589,9 @@ fn print_imports(imports: &[String], implemented: &HashSet<String>) {
         }
     }
 
-    let (have, lack): (Vec<&String>, Vec<&String>) =
-        classes.iter().partition(|c| implemented.contains(c.as_str()));
+    let (have, lack): (Vec<&String>, Vec<&String>) = classes
+        .iter()
+        .partition(|c| implemented.contains(c.as_str()));
     println!("  imports: {} external symbols", imports.len());
     println!(
         "    Objective-C classes: {} ({} declared in ButterflyKit)",
@@ -593,7 +604,10 @@ fn print_imports(imports: &[String], implemented: &HashSet<String>) {
     if !lack.is_empty() {
         println!("      missing: {}", join(&lack));
     }
-    println!("    Objective-C runtime functions: {} (none declared)", runtime.len());
+    println!(
+        "    Objective-C runtime functions: {} (none declared)",
+        runtime.len()
+    );
     println!(
         "      {}",
         runtime.iter().cloned().collect::<Vec<_>>().join(", ")
@@ -611,6 +625,43 @@ fn join(items: &[&String]) -> String {
         .map(|s| s.as_str())
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Maps the arm64 slice into memory and reports its layout and fixups. Static only.
+fn load_ipa(path: &Path) -> Result<(), Box<dyn Error>> {
+    let metadata = ipa::inspect_file(path)?;
+    let options = butterfly_macho::loader::LoadOptions::default();
+    let image = butterfly_macho::loader::map_arm64(&metadata.executable_bytes, &options)
+        .map_err(|e| format!("cannot load image: {e}"))?;
+
+    println!("Executable: {}", metadata.executable_path);
+    match image.entry_address {
+        Some(entry) => println!("Entry point: 0x{entry:x}"),
+        None => println!("Entry point: none"),
+    }
+    println!(
+        "Load base: 0x{:x} (preferred 0x{:x})",
+        image.load_base, image.preferred_base
+    );
+    println!("Mapped segments:");
+    for seg in &image.segments {
+        println!(
+            "  {:<12} 0x{:x} ({} bytes)",
+            seg.name, seg.address, seg.size
+        );
+    }
+    println!("Rebases applied: {}", image.rebases_applied);
+    println!(
+        "Binds applied: {}, import stubs: {}",
+        image.binds_applied,
+        image.stubs.len()
+    );
+    println!(
+        "Symbols the runtime must provide: {}",
+        image.unresolved_symbols.join(", ")
+    );
+    println!("Static load only; nothing was executed.");
+    Ok(())
 }
 
 fn main() {

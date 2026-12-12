@@ -6,7 +6,9 @@ and Butterfly builds it against a UIKit-style API implemented in Rust.
 
 Butterfly builds Swift source apps for Linux. It does not yet execute iOS binaries
 from `.ipa` archives; IPA inspection and Mach-O metadata parsing are the first
-steps toward evaluating binary compatibility.
+steps toward evaluating binary compatibility. The Mach-O loader currently maps
+unencrypted arm64 application images and applies classic dyld pointer fixups into
+a non-executable buffer; it does not run the app.
 
 ## Layout
 
@@ -14,7 +16,7 @@ steps toward evaluating binary compatibility.
 crates/
   butterfly-core/   Rust: view tree, layout, backend trait
   butterfly-abi/    Rust: C ABI (cdylib/staticlib) + include/butterfly.h
-  butterfly-macho/  Rust: safe 64-bit Mach-O/FAT metadata parser
+  butterfly-macho/  Rust: safe 64-bit Mach-O/FAT parser and static arm64 mapper
   butterfly-cli/    Rust: `butterfly` command (check, preview, build, run)
 sdk/
   ButterflyKit/     Swift package: ButterflyKit API, `UIKit`, and `WebKit` compatibility modules
@@ -50,6 +52,7 @@ cargo run -p butterfly-cli -- run apps/hello
 cargo run -p butterfly-cli -- run apps/tictactoe
 cargo run -p butterfly-cli -- run apps/webkit
 cargo run -p butterfly-cli -- ipa inspect path/to/App.ipa
+cargo run -p butterfly-cli -- ipa load path/to/App.ipa
 ```
 
 `butterfly run <app-dir>` builds and launches the app. Add `--build-only` to
@@ -91,6 +94,11 @@ entry = "src/main.swift"
   metadata from XML or binary plists, then reports architectures, file types,
   linked dylibs, and encryption markers using the safe `butterfly-macho` parser.
   Inspection is read-only and does not extract or execute the app.
+- In progress: `butterfly ipa load <file.ipa>` statically maps an unencrypted
+  arm64 `MH_EXECUTE` image into a bounded, non-executable buffer, applies classic
+  pointer rebase/bind streams, and reports unresolved imports. Chained fixups,
+  encrypted images, and non-pointer fixup types are explicitly unsupported; this
+  command does not execute the app or provide callable import stubs.
 - Not implemented: Objective-C ABI binaries, `libobjc.A.dylib`, Swift `.dylib`
   binaries, iOS `.ipa` execution, nib/storyboard archive decoding,
   real Metal/OpenGLES GPU execution, and hardware sensor/media backends.

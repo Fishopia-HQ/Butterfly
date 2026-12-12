@@ -1,8 +1,9 @@
-//! Safe, metadata-only parsing of 64-bit Mach-O and FAT/FAT64 binaries.
+//! Safe parsing of 64-bit Mach-O and FAT/FAT64 binaries.
 //!
-//! The parser does not execute code, interpret segments, or process relocations.
-//! Use [`parse`] to obtain architecture, file-type, linked-dylib, and encryption
-//! metadata for each thin binary or universal-binary slice.
+//! Use [`parse`] to inspect architecture, file type, linked dylibs, segments,
+//! encryption, and dyld metadata. [`loader::map_arm64`] can statically map an
+//! unencrypted arm64 executable and apply classic pointer fixups into an owned,
+//! non-executable buffer. Neither operation executes code.
 //!
 //! ```
 //! # fn inspect(bytes: &[u8]) -> Result<(), butterfly_macho::ParseError> {
@@ -16,14 +17,22 @@
 
 use std::fmt;
 
+pub mod loader;
+
 const MH_MAGIC_64: u32 = 0xfeed_facf;
 const FAT_MAGIC: u32 = 0xcafe_babe;
 const FAT_MAGIC_64: u32 = 0xcafe_babf;
 const HEADER_64_SIZE: usize = 32;
 const FAT_ARCH_SIZE: usize = 20;
 const FAT_ARCH_64_SIZE: usize = 32;
+const SEGMENT_64_SIZE: usize = 72;
+const SECTION_64_SIZE: usize = 80;
 
 const LC_SYMTAB: u32 = 0x0000_0002;
+const LC_SEGMENT_64: u32 = 0x0000_0019;
+const LC_DYLD_INFO: u32 = 0x0000_0022;
+const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
+const LC_MAIN: u32 = 0x8000_0028;
 const LC_LOAD_DYLIB: u32 = 0x0000_000c;
 const LC_LOAD_WEAK_DYLIB: u32 = 0x8000_0018;
 const LC_REEXPORT_DYLIB: u32 = 0x8000_001f;
@@ -31,6 +40,7 @@ const LC_LAZY_LOAD_DYLIB: u32 = 0x0000_0020;
 const LC_LOAD_UPWARD_DYLIB: u32 = 0x8000_0023;
 const LC_ENCRYPTION_INFO: u32 = 0x0000_0021;
 const LC_ENCRYPTION_INFO_64: u32 = 0x0000_002c;
+const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
 
 /// Errors returned when a Mach-O or universal-binary structure is malformed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +149,34 @@ impl EncryptionInfo {
     }
 }
 
+/// One LC_SEGMENT_64 load command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Segment {
+    pub name: String,
+    pub vmaddr: u64,
+    pub vmsize: u64,
+    pub fileoff: u64,
+    pub filesize: u64,
+    pub maxprot: u32,
+    pub initprot: u32,
+}
+
+/// Opcode-stream locations from LC_DYLD_INFO / LC_DYLD_INFO_ONLY.
+/// Offsets are relative to the start of the thin image, like `fileoff`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DyldInfo {
+    pub rebase_off: u32,
+    pub rebase_size: u32,
+    pub bind_off: u32,
+    pub bind_size: u32,
+    pub weak_bind_off: u32,
+    pub weak_bind_size: u32,
+    pub lazy_bind_off: u32,
+    pub lazy_bind_size: u32,
+    /// Data range for LC_DYLD_CHAINED_FIXUPS, unsupported by this loader phase.
+    pub chained_fixups: Option<(u32, u32)>,
+}
+
 /// Metadata parsed from one thin Mach-O image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Slice {
@@ -157,6 +195,16 @@ pub struct Slice {
     /// Undefined external symbols this image expects from other images
     /// (for example `_OBJC_CLASS_$_UIView` or `_UIApplicationMain`).
     pub imports: Vec<String>,
+    /// Segments in load-command order (the order dyld fixup opcodes index into).
+    pub segments: Vec<Segment>,
+    /// Rebase and bind opcode streams, if the image uses LC_DYLD_INFO(_ONLY).
+    pub dyld_info: Option<DyldInfo>,
+    /// Entry point offset from LC_MAIN, relative to the __TEXT segment's vmaddr.
+    pub entry_offset: Option<u64>,
+    /// Where this slice starts in the input file (0 for thin files).
+    pub offset: usize,
+    /// Length of this slice in the input file.
+    pub size: usize,
 }
 
 impl Slice {
@@ -292,7 +340,9 @@ fn parse_fat(bytes: &[u8], endian: Endian, is_64: bool) -> Result<Binary, ParseE
             // arm64 slice in the same FAT file can still be inspected.
             continue;
         }
-        let slice = parse_thin(slice_bytes, endian_of_macho(slice_bytes)?)?;
+        let mut slice = parse_thin(slice_bytes, endian_of_macho(slice_bytes)?)?;
+        slice.offset = start;
+        slice.size = size;
         if declared_cpu != slice.cpu_type
             || subtype_base(declared_subtype) != subtype_base(slice.cpu_subtype)
         {
@@ -347,11 +397,15 @@ fn collect_imports(
         }
         let tail = strings
             .get(string_index..)
-            .ok_or(ParseError::InvalidLoadCommand("symbol name outside string table"))?;
+            .ok_or(ParseError::InvalidLoadCommand(
+                "symbol name outside string table",
+            ))?;
         let nul = tail
             .iter()
             .position(|byte| *byte == 0)
-            .ok_or(ParseError::InvalidLoadCommand("symbol name is not terminated"))?;
+            .ok_or(ParseError::InvalidLoadCommand(
+                "symbol name is not terminated",
+            ))?;
         let name = std::str::from_utf8(&tail[..nul])
             .map_err(|_| ParseError::InvalidLoadCommand("symbol name is not UTF-8"))?;
         imports.push(name.to_owned());
@@ -371,6 +425,32 @@ fn is_32bit_macho(bytes: &[u8]) -> bool {
 
 fn subtype_base(cpu_subtype: u32) -> u32 {
     cpu_subtype & 0x00ff_ffff
+}
+
+fn validate_command_data_range(
+    bytes: &[u8],
+    offset: u32,
+    size: u32,
+    description: &'static str,
+) -> Result<(), ParseError> {
+    if size == 0 {
+        return Ok(());
+    }
+    let start = usize::try_from(offset)
+        .map_err(|_| ParseError::InvalidLoadCommand("data offset overflow"))?;
+    let length =
+        usize::try_from(size).map_err(|_| ParseError::InvalidLoadCommand("data size overflow"))?;
+    let end = start
+        .checked_add(length)
+        .ok_or(ParseError::InvalidLoadCommand("data range overflow"))?;
+    if end > bytes.len() {
+        return Err(ParseError::InvalidLoadCommand(match description {
+            "dyld opcode" => "dyld opcode range is outside the Mach-O image",
+            "chained fixups" => "chained fixups range is outside the Mach-O image",
+            _ => "load-command data range is outside the Mach-O image",
+        }));
+    }
+    Ok(())
 }
 
 fn endian_of_macho(bytes: &[u8]) -> Result<Endian, ParseError> {
@@ -415,6 +495,9 @@ fn parse_thin(bytes: &[u8], endian: Endian) -> Result<Slice, ParseError> {
     let mut dylibs = Vec::new();
     let mut encryption = None;
     let mut symtab: Option<(usize, usize, usize, usize)> = None;
+    let mut segments = Vec::new();
+    let mut dyld_info = None;
+    let mut entry_offset = None;
     for _ in 0..ncmds {
         if cursor
             .checked_add(8)
@@ -482,6 +565,111 @@ fn parse_thin(bytes: &[u8], endian: Endian) -> Result<Slice, ParseError> {
                 cryptid: endian.u32(&payload[16..20])?,
             });
         }
+        if command == LC_SEGMENT_64 {
+            if command_size < SEGMENT_64_SIZE {
+                return Err(ParseError::InvalidLoadCommand(
+                    "segment command is smaller than its fixed fields",
+                ));
+            }
+            let name_end = payload[8..24].iter().position(|b| *b == 0).unwrap_or(16);
+            let vmaddr = endian.u64(&payload[24..32])?;
+            let vmsize = endian.u64(&payload[32..40])?;
+            let fileoff = endian.u64(&payload[40..48])?;
+            let filesize = endian.u64(&payload[48..56])?;
+            let section_count = usize::try_from(endian.u32(&payload[64..68])?)
+                .map_err(|_| ParseError::InvalidLoadCommand("section count overflow"))?;
+            let required_size = section_count
+                .checked_mul(SECTION_64_SIZE)
+                .and_then(|size| SEGMENT_64_SIZE.checked_add(size))
+                .ok_or(ParseError::InvalidLoadCommand(
+                    "section table size overflow",
+                ))?;
+            if required_size > command_size {
+                return Err(ParseError::InvalidLoadCommand(
+                    "section table extends beyond segment command",
+                ));
+            }
+            vmaddr
+                .checked_add(vmsize)
+                .ok_or(ParseError::InvalidLoadCommand(
+                    "segment virtual range overflow",
+                ))?;
+            let file_end = fileoff
+                .checked_add(filesize)
+                .ok_or(ParseError::InvalidLoadCommand(
+                    "segment file range overflow",
+                ))?;
+            if file_end > bytes.len() as u64 {
+                return Err(ParseError::InvalidLoadCommand(
+                    "segment file range is outside the Mach-O image",
+                ));
+            }
+            segments.push(Segment {
+                name: String::from_utf8_lossy(&payload[8..8 + name_end]).into_owned(),
+                vmaddr,
+                vmsize,
+                fileoff,
+                filesize,
+                maxprot: endian.u32(&payload[56..60])?,
+                initprot: endian.u32(&payload[60..64])?,
+            });
+        } else if command == LC_DYLD_INFO || command == LC_DYLD_INFO_ONLY {
+            if command_size < 48 {
+                return Err(ParseError::InvalidLoadCommand(
+                    "dyld info command is smaller than its fixed fields",
+                ));
+            }
+            if dyld_info.is_some() {
+                return Err(ParseError::InvalidLoadCommand(
+                    "multiple dyld info commands",
+                ));
+            }
+            let chained_fixups = dyld_info
+                .as_ref()
+                .and_then(|previous: &DyldInfo| previous.chained_fixups);
+            let info = DyldInfo {
+                rebase_off: endian.u32(&payload[8..12])?,
+                rebase_size: endian.u32(&payload[12..16])?,
+                bind_off: endian.u32(&payload[16..20])?,
+                bind_size: endian.u32(&payload[20..24])?,
+                weak_bind_off: endian.u32(&payload[24..28])?,
+                weak_bind_size: endian.u32(&payload[28..32])?,
+                lazy_bind_off: endian.u32(&payload[32..36])?,
+                lazy_bind_size: endian.u32(&payload[36..40])?,
+                chained_fixups,
+            };
+            for (offset, size) in [
+                (info.rebase_off, info.rebase_size),
+                (info.bind_off, info.bind_size),
+                (info.weak_bind_off, info.weak_bind_size),
+                (info.lazy_bind_off, info.lazy_bind_size),
+            ] {
+                validate_command_data_range(bytes, offset, size, "dyld opcode")?;
+            }
+            dyld_info = Some(info);
+        } else if command == LC_DYLD_CHAINED_FIXUPS {
+            if command_size < 16 {
+                return Err(ParseError::InvalidLoadCommand(
+                    "chained-fixups command is smaller than its fixed fields",
+                ));
+            }
+            let offset = endian.u32(&payload[8..12])?;
+            let size = endian.u32(&payload[12..16])?;
+            validate_command_data_range(bytes, offset, size, "chained fixups")?;
+            let info = dyld_info.get_or_insert_with(DyldInfo::default);
+            if info.chained_fixups.replace((offset, size)).is_some() {
+                return Err(ParseError::InvalidLoadCommand(
+                    "multiple chained-fixups commands",
+                ));
+            }
+        } else if command == LC_MAIN {
+            if command_size < 24 {
+                return Err(ParseError::InvalidLoadCommand(
+                    "main command is smaller than its fixed fields",
+                ));
+            }
+            entry_offset = Some(endian.u64(&payload[8..16])?);
+        }
         if command == LC_SYMTAB {
             if command_size < 24 {
                 return Err(ParseError::InvalidLoadCommand(
@@ -512,6 +700,11 @@ fn parse_thin(bytes: &[u8], endian: Endian) -> Result<Slice, ParseError> {
         dylibs,
         encryption,
         imports,
+        segments,
+        dyld_info,
+        entry_offset,
+        offset: 0,
+        size: bytes.len(),
     })
 }
 
@@ -653,7 +846,10 @@ mod tests {
         let parsed = parse(&bytes).unwrap();
         assert_eq!(
             parsed.slices[0].imports,
-            vec!["_UIApplicationMain".to_string(), "_OBJC_CLASS_$_UIView".to_string()]
+            vec![
+                "_UIApplicationMain".to_string(),
+                "_OBJC_CLASS_$_UIView".to_string()
+            ]
         );
     }
 
