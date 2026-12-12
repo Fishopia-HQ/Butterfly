@@ -385,7 +385,8 @@ impl Backend for SdlBackend {
         const MOUSE_UP: u32 = sys::SDL_EventType::SDL_MOUSEBUTTONUP as u32;
         const MOUSE_WHEEL: u32 = sys::SDL_EventType::SDL_MOUSEWHEEL as u32;
         const LEFT_BUTTON: u8 = sys::SDL_BUTTON_LEFT as u8;
-        const KEY_DOWN: u32 = sys::SDL_EventType::SDL_KEYDOWN as u32;
+        const TEXT_INPUT: u32 = sys::SDL_EventType::SDL_TEXTINPUT as u32;
+const KEY_DOWN: u32 = sys::SDL_EventType::SDL_KEYDOWN as u32;
         const KEY_UP: u32 = sys::SDL_EventType::SDL_KEYUP as u32;
 
         let mut out = Vec::new();
@@ -414,6 +415,18 @@ impl Backend for SdlBackend {
                         self.forward_to_webview(tree, x, y, WebAction::Click);
                     }
                 }
+            } else if kind == TEXT_INPUT {
+                // SAFETY: for text-input events the `text` union member is the active one.
+                let text = unsafe { raw.text };
+                let bytes: Vec<u8> = text
+                    .text
+                    .iter()
+                    .take_while(|byte| **byte != 0)
+                    .map(|byte| *byte as u8)
+                    .collect();
+                for ch in String::from_utf8_lossy(&bytes).chars() {
+                    out.push(Event::Text(ch));
+                }
             } else if kind == KEY_DOWN || kind == KEY_UP {
                 // SAFETY: for key events the `key` union member is the active one.
                 let key = unsafe { raw.key };
@@ -430,6 +443,7 @@ impl Backend for SdlBackend {
                     97 => Some(butterfly_core::key::A),
                     115 => Some(butterfly_core::key::S),
                     100 => Some(butterfly_core::key::D),
+                    8 => Some(butterfly_core::key::BACKSPACE),
                     _ => None,
                 };
                 // Ignore key-repeat so holding a key sends one press, not a stream.

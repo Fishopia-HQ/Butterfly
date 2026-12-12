@@ -443,6 +443,11 @@ fn run() -> Result<(), Box<dyn Error>> {
             .filter(|pair| pair[0] == "--tap")
             .map(|pair| pair[1].clone())
             .collect();
+        // `--type <text>` types into the first text field before the taps run.
+        let type_text: Option<String> = args
+            .windows(2)
+            .find(|pair| pair[0] == "--type")
+            .map(|pair| pair[1].clone());
         let positional: Vec<&String> = args
             .iter()
             .enumerate()
@@ -451,7 +456,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 a.as_str() != "--imports"
                     && a.as_str() != "--show"
                     && a.as_str() != "--tap"
-                    && !(*i >= 1 && args[*i - 1] == "--tap")
+                    && a.as_str() != "--type"
+                    && !(*i >= 1 && (args[*i - 1] == "--tap" || args[*i - 1] == "--type"))
             })
             .map(|(_, a)| a)
             .collect();
@@ -463,7 +469,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 return load_ipa(&PathBuf::from(file));
             }
             [cmd, file] if cmd.as_str() == "run" => {
-                return run_ipa(&PathBuf::from(file), show, &tap_titles);
+                return run_ipa(&PathBuf::from(file), show, &tap_titles, type_text.as_deref());
             }
             _ => {
                 eprintln!("usage: butterfly ipa inspect <file.ipa> [--imports] | load <file.ipa> | run <file.ipa>");
@@ -699,7 +705,12 @@ fn load_ipa(path: &Path) -> Result<(), Box<dyn Error>> {
 
 /// Maps the app and runs it on the emulator. Imports without host code stop the run.
 /// With `show`, the app stays open in a window and taps are sent back to it.
-fn run_ipa(path: &Path, show: bool, tap_titles: &[String]) -> Result<(), Box<dyn Error>> {
+fn run_ipa(
+    path: &Path,
+    show: bool,
+    tap_titles: &[String],
+    type_text: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
     let metadata = ipa::inspect_file(path)?;
     let options = butterfly_macho::loader::LoadOptions::default();
     let image = butterfly_macho::loader::map_arm64(&metadata.executable_bytes, &options)
@@ -734,6 +745,12 @@ fn run_ipa(path: &Path, show: bool, tap_titles: &[String]) -> Result<(), Box<dyn
             println!("  {count:>4}x {message}");
         }
     }
+    if let Some(text) = type_text {
+        let screen = session.screen().ok_or("the app built no window")?;
+        let (field, _) = find_text_field(&screen).ok_or("the screen has no text field")?;
+        session.set_text(field, text);
+        println!("Typed {text:?} into the text field");
+    }
     if !tap_titles.is_empty() {
         for title in tap_titles {
             let screen = session.screen().ok_or("the app built no window")?;
@@ -759,6 +776,14 @@ fn run_ipa(path: &Path, show: bool, tap_titles: &[String]) -> Result<(), Box<dyn
     Ok(())
 }
 
+/// The first text field on the screen: its emulated address and the text it holds.
+fn find_text_field(node: &butterfly_emu::ScreenNode) -> Option<(u64, String)> {
+    if node.class == "UITextField" {
+        return Some((node.address, node.text.clone().unwrap_or_default()));
+    }
+    node.children.iter().find_map(find_text_field)
+}
+
 /// The emulated address of the first button with this title, searching depth-first.
 fn find_button(node: &butterfly_emu::ScreenNode, title: &str) -> Option<u64> {
     if node.class == "UIButton" && node.text.as_deref() == Some(title) {
@@ -770,9 +795,13 @@ fn find_button(node: &butterfly_emu::ScreenNode, title: &str) -> Option<u64> {
 /// Prints the app's screen as an indented tree.
 fn print_screen(node: &butterfly_emu::ScreenNode, depth: usize) {
     let indent = "  ".repeat(depth);
+    let frame = match node.frame {
+        Some([x, y, w, h]) => format!(" @({x:.0},{y:.0} {w:.0}x{h:.0})"),
+        None => String::new(),
+    };
     match &node.text {
-        Some(text) => println!("{indent}{} {:?}", node.class, text),
-        None => println!("{indent}{}", node.class),
+        Some(text) => println!("{indent}{} {:?}{frame}", node.class, text),
+        None => println!("{indent}{}{frame}", node.class),
     }
     for child in &node.children {
         print_screen(child, depth + 1);
@@ -784,14 +813,21 @@ fn print_screen(node: &butterfly_emu::ScreenNode, depth: usize) {
 fn build_tree(
     screen: &butterfly_emu::ScreenNode,
 ) -> Result<(butterfly_core::ViewTree, std::collections::HashMap<butterfly_core::ViewId, u64>), Box<dyn Error>> {
-    use butterfly_core::{ViewId, ViewKind, ViewTree};
+    use butterfly_core::{LayoutAttribute, ViewId, ViewKind, ViewTree};
 
     fn add(
         tree: &mut ViewTree,
         addresses: &mut std::collections::HashMap<ViewId, u64>,
         node: &butterfly_emu::ScreenNode,
+        parent_class: Option<&str>,
     ) -> Result<ViewId, Box<dyn Error>> {
         let text = node.text.clone().unwrap_or_default();
+        // Radio buttons are plain buttons in the window, so mark them with a circle.
+        let text = if parent_class == Some("RadioButton") && node.class == "UIButton" {
+            format!("○ {text}")
+        } else {
+            text
+        };
         let kind = match node.class.as_str() {
             "UILabel" => ViewKind::Label { text },
             "UIButton" => ViewKind::Button { title: text },
@@ -803,8 +839,18 @@ fn build_tree(
         };
         let id = tree.create(kind);
         addresses.insert(id, node.address);
+        // The app's frame, relative to its superview, becomes absolute constraints. The
+        // root keeps the window bounds.
+        if let (Some([x, y, w, h]), Some(_)) = (node.frame, parent_class) {
+            if w > 0.0 && h > 0.0 {
+                tree.set_constraint(id, LayoutAttribute::Leading, x)?;
+                tree.set_constraint(id, LayoutAttribute::Top, y)?;
+                tree.set_constraint(id, LayoutAttribute::Width, w)?;
+                tree.set_constraint(id, LayoutAttribute::Height, h)?;
+            }
+        }
         for child in &node.children {
-            let child = add(tree, addresses, child)?;
+            let child = add(tree, addresses, child, Some(node.class.as_str()))?;
             tree.add_subview(id, child)?;
         }
         Ok(id)
@@ -812,7 +858,7 @@ fn build_tree(
 
     let mut tree = ViewTree::new();
     let mut addresses = std::collections::HashMap::new();
-    let root = add(&mut tree, &mut addresses, screen)?;
+    let root = add(&mut tree, &mut addresses, screen, None)?;
     tree.set_root(root)?;
     Ok((tree, addresses))
 }
@@ -856,6 +902,7 @@ fn show_screen(
             tree.layout(bounds)?;
             backend.present(&tree)?;
             let mut tapped = None;
+            let mut typed = false;
             for event in backend.poll_events(&mut tree) {
                 match event {
                     Event::Quit => return Ok(()),
@@ -864,12 +911,32 @@ fn show_screen(
                             tapped = Some(*address);
                         }
                     }
+                    Event::Text(ch) => {
+                        if let Some((field, mut text)) = find_text_field(&screen) {
+                            text.push(ch);
+                            session.set_text(field, &text);
+                            typed = true;
+                        }
+                    }
+                    Event::Key { code, down: true } if code == butterfly_core::key::BACKSPACE => {
+                        if let Some((field, mut text)) = find_text_field(&screen) {
+                            text.pop();
+                            session.set_text(field, &text);
+                            typed = true;
+                        }
+                    }
                     _ => {}
                 }
             }
             if let Some(address) = tapped {
                 let report = session.tap(address)?;
                 report_tap(&report);
+                if let Some(next) = session.screen() {
+                    screen = next;
+                }
+                break;
+            }
+            if typed {
                 if let Some(next) = session.screen() {
                     screen = next;
                 }

@@ -404,6 +404,7 @@ pub unsafe extern "C" fn bf_run(
                         cb(id.0, ctx);
                     }
                 }
+                Event::Text(_) => {}
                 Event::Select { view, row } => {
                     if let Some(cb) = on_select {
                         cb(view.0, row as u32, ctx);

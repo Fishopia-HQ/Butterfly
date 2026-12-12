@@ -37,6 +37,8 @@ mod sys {
     pub const REG_X30: c_int = 2;
     pub const REG_SP: c_int = 4;
     pub const REG_PC: c_int = 260;
+    /// D0 to D3 hold the four doubles of a CGRect argument.
+    pub const REG_D0: c_int = 40;
 
     #[link(name = "unicorn")]
     extern "C" {
@@ -125,7 +127,7 @@ pub enum Stop {
     Fault { pc: u64, message: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RunReport {
     pub stop: Stop,
     /// Symbols whose host implementations ran, in call order.
@@ -141,10 +143,12 @@ pub struct RunReport {
 }
 
 /// One view in the app's screen: its UIKit class, its text if it has any, and its children.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ScreenNode {
     /// The emulated object's address, used to send taps back to the app.
     pub address: u64,
+    /// The frame the app gave the view (x, y, width, height), relative to its superview.
+    pub frame: Option<[f32; 4]>,
     pub class: String,
     pub text: Option<String>,
     pub children: Vec<ScreenNode>,
@@ -190,6 +194,7 @@ pub struct Machine {
     view_texts: HashMap<u64, String>,
     button_actions: HashMap<u64, (u64, u64)>,
     presented: Vec<u64>,
+    view_frames: HashMap<u64, [f64; 4]>,
     controller_views: HashMap<u64, u64>,
     view_children: HashMap<u64, Vec<u64>>,
     arrays: HashMap<u64, Vec<u64>>,
@@ -217,6 +222,7 @@ impl Machine {
             view_texts: HashMap::new(),
             button_actions: HashMap::new(),
             presented: Vec::new(),
+            view_frames: HashMap::new(),
             controller_views: HashMap::new(),
             view_children: HashMap::new(),
             arrays: HashMap::new(),
@@ -246,6 +252,26 @@ impl Machine {
         let mut array = [0u8; 8];
         array.copy_from_slice(&bytes);
         Ok(u64::from_le_bytes(array))
+    }
+
+    /// Writes a CoreFoundation string object holding `text` into the object arena.
+    fn make_cfstring(&mut self, text: &str) -> Result<u64, EmuError> {
+        let bytes = text.as_bytes();
+        let size = (32 + bytes.len() as u64 + 15) & !15;
+        let object = self.data_next;
+        let end = object
+            .checked_add(size)
+            .ok_or_else(|| EmuError::Image("string address overflow".into()))?;
+        if end > DATA_BASE + DATA_SIZE {
+            return Err(EmuError::Image("Objective-C object arena is full".into()));
+        }
+        self.data_next = end;
+        let mut header = [0u8; 32];
+        header[16..24].copy_from_slice(&(object + 32).to_le_bytes());
+        header[24..32].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+        self.write_mem(object, &header)?;
+        self.write_mem(object + 32, bytes)?;
+        Ok(object)
     }
 
     /// Reads the text of a CoreFoundation string object (`__CFString`). The character
@@ -450,6 +476,13 @@ impl Machine {
         };
         let marker = if receiver_is_class { "" } else { "-" };
         self.messages.push(format!("{owner} {marker}{selector}"));
+        if !receiver_is_class && (selector == "setFrame:" || selector == "initWithFrame:") {
+            let mut frame = [0f64; 4];
+            for (index, slot) in frame.iter_mut().enumerate() {
+                *slot = f64::from_bits(self.reg(sys::REG_D0 + index as c_int)?);
+            }
+            self.view_frames.insert(receiver, frame);
+        }
         let class_address = if receiver_is_class {
             receiver
         } else if let Some(class_address) = self.runtime.instance_class(receiver) {
@@ -675,7 +708,10 @@ impl Machine {
         }
         // Text fields are not editable yet, so their text reads as nil (no string).
         if !receiver_is_class && selector == "text" && class_name == "UITextField" {
-            return Ok(0);
+            return match self.view_texts.get(&receiver).cloned() {
+                Some(text) => self.make_cfstring(&text),
+                None => Ok(0),
+            };
         }
         // CGColorRef is only handed to layer setters, which are no-ops, so the color object stands in.
         if !receiver_is_class && selector == "CGColor" {
@@ -843,6 +879,7 @@ impl Machine {
                 Some(view) => self.screen_node(*view, 0),
                 None => ScreenNode {
                     address: *presented,
+                    frame: None,
                     class: "UIViewController".into(),
                     text: None,
                     children: Vec::new(),
@@ -871,6 +908,7 @@ impl Machine {
         };
         ScreenNode {
             address: view,
+            frame: self.view_frames.get(&view).map(|f| [f[0] as f32, f[1] as f32, f[2] as f32, f[3] as f32]),
             class,
             text: self.view_texts.get(&view).cloned(),
             children,
@@ -1217,6 +1255,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// Sets the text the window typed into a text field.
+    pub fn set_text(&mut self, field: u64, text: &str) {
+        self.machine.view_texts.insert(field, text.to_string());
+    }
+
     /// The app's current screen.
     pub fn screen(&self) -> Option<ScreenNode> {
         self.machine.screen()

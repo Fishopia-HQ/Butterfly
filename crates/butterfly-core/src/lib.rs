@@ -145,6 +145,8 @@ pub enum Event {
     Select { view: ViewId, row: usize },
     /// A key was pressed (`down` true) or released. `code` is one of the `key` constants.
     Key { code: u32, down: bool },
+    /// A character was typed into the focused text input.
+    Text(char),
 }
 
 /// Key codes delivered with `Event::Key`. Other keys are not reported.
@@ -160,6 +162,7 @@ pub mod key {
     pub const A: u32 = 9;
     pub const S: u32 = 10;
     pub const D: u32 = 11;
+    pub const BACKSPACE: u32 = 12;
 }
 
 /// Owns every view. Views refer to each other by `ViewId`.
@@ -1513,6 +1516,23 @@ mod tests {
             tree.set_canvas_pixels(label, 1, 1, vec![0; 4]),
             Err(TreeError::WrongKind(label))
         );
+    }
+
+    #[test]
+    fn explicit_constraints_place_a_child_inside_its_parent() {
+        let mut tree = ViewTree::new();
+        let root = tree.create(ViewKind::Container);
+        let button = tree.create(ViewKind::Button { title: "Go".into() });
+        tree.add_subview(root, button).unwrap();
+        tree.set_root(root).unwrap();
+        tree.set_constraint(button, LayoutAttribute::Leading, 40.0).unwrap();
+        tree.set_constraint(button, LayoutAttribute::Top, 100.0).unwrap();
+        tree.set_constraint(button, LayoutAttribute::Width, 120.0).unwrap();
+        tree.set_constraint(button, LayoutAttribute::Height, 30.0).unwrap();
+        tree.layout(Rect { x: 0.0, y: 0.0, width: 390.0, height: 844.0 }).unwrap();
+
+        let frame = tree.get(button).unwrap().frame;
+        assert_eq!((frame.x, frame.y, frame.width, frame.height), (40.0, 100.0, 120.0, 30.0));
     }
 
     #[test]
