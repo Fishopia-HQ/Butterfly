@@ -231,13 +231,17 @@ fn parse_methods(
     list_address: u64,
     selectors: &mut HashMap<String, u64>,
 ) -> Result<HashMap<String, u64>, EmuError> {
+    /// Set in the list header when entries hold 32-bit offsets instead of pointers.
+    const RELATIVE_METHODS: u32 = 0x8000_0000;
     if list_address == 0 {
         return Ok(HashMap::new());
     }
-    let flags_and_size = image_u32(image, list_address)?;
-    let entry_size = (flags_and_size & 0xffff) as usize;
+    let header = image_u32(image, list_address)?;
+    let relative = header & RELATIVE_METHODS != 0;
+    let entry_size = (header & 0x0000_fffc) as usize;
     let count = image_u32(image, list_address + 4)? as usize;
-    if entry_size < 3 * POINTER_SIZE || count > 100_000 {
+    let minimum = if relative { 12 } else { 3 * POINTER_SIZE };
+    if entry_size < minimum || count > 100_000 {
         return Err(EmuError::Image(
             "Objective-C method list has invalid dimensions".into(),
         ));
@@ -248,16 +252,41 @@ fn parse_methods(
             .checked_add(8)
             .and_then(|base| base.checked_add((index * entry_size) as u64))
             .ok_or_else(|| EmuError::Image("method list address overflow".into()))?;
-        let name_pointer = image_u64(image, entry)?;
-        let implementation = image_u64(image, entry + 16)?;
-        if name_pointer == 0 || implementation == 0 {
+        let (name_target, implementation) = if relative {
+            (relative_target(image, entry)?, relative_target(image, entry + 8)?)
+        } else {
+            (image_u64(image, entry)?, image_u64(image, entry + 16)?)
+        };
+        if name_target == 0 || implementation == 0 {
             continue;
         }
-        let name = image_cstring(image, name_pointer)?;
+        let (name, name_pointer) = if relative {
+            selector_from_reference(image, name_target)?
+        } else {
+            (image_cstring(image, name_target)?, name_target)
+        };
         selectors.entry(name.clone()).or_insert(name_pointer);
         methods.insert(name, implementation);
     }
     Ok(methods)
+}
+
+/// Follows a 32-bit offset stored at `field`, relative to the field's own address.
+fn relative_target(image: &LoadedImage, field: u64) -> Result<u64, EmuError> {
+    let offset = image_u32(image, field)? as i32;
+    Ok(field.wrapping_add_signed(i64::from(offset)))
+}
+
+/// A relative method name points at a C string, or at a selector reference that holds the
+/// string's address. Returns the selector name and the address of its string.
+fn selector_from_reference(image: &LoadedImage, target: u64) -> Result<(String, u64), EmuError> {
+    if let Ok(name) = image_cstring(image, target) {
+        if !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Ok((name, target));
+        }
+    }
+    let string = image_u64(image, target)?;
+    Ok((image_cstring(image, string)?, string))
 }
 
 fn image_slice(image: &LoadedImage, address: u64, size: usize) -> Result<&[u8], EmuError> {
