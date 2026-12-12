@@ -6,6 +6,7 @@ members = [
     "crates/butterfly-cli",
     "crates/butterfly-sdl",
     "crates/butterfly-macho",
+    "crates/butterfly-emu",
 ]
 
 [workspace.package]

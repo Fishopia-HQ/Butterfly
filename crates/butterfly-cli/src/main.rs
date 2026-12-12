@@ -684,14 +684,25 @@ fn run_ipa(path: &Path) -> Result<(), Box<dyn Error>> {
     println!("Executable: {}", metadata.executable_path);
     match &report.stop {
         butterfly_emu::Stop::Returned => println!("Stopped: the entry point returned"),
-        butterfly_emu::Stop::UnimplementedImport { symbol, stub, caller } => println!(
+        butterfly_emu::Stop::UnimplementedImport {
+            symbol,
+            stub,
+            caller,
+        } => println!(
             "Stopped: called unimplemented import {symbol} (stub 0x{stub:x}) from 0x{caller:x}"
         ),
         butterfly_emu::Stop::Fault { pc, message } => {
             println!("Stopped: fault at 0x{pc:x}: {message}")
         }
     }
-    println!("Host calls: {}", if report.host_calls.is_empty() { "none".into() } else { report.host_calls.join(", ") });
+    println!(
+        "Host calls: {}",
+        if report.host_calls.is_empty() {
+            "none".into()
+        } else {
+            report.host_calls.join(", ")
+        }
+    );
     println!("Final PC: 0x{:x}", report.final_pc);
     Ok(())
 }

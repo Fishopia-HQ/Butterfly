@@ -10,6 +10,9 @@ use std::collections::HashMap;
 use std::ffi::{c_int, c_void, CStr};
 use std::fmt;
 
+mod objc;
+use objc::Runtime;
+
 pub mod host;
 
 #[allow(non_camel_case_types)]
@@ -46,7 +49,12 @@ mod sys {
             bytes: *const c_void,
             size: usize,
         ) -> uc_err;
-        pub fn uc_mem_read(uc: *mut uc_engine, address: u64, bytes: *mut c_void, size: usize) -> uc_err;
+        pub fn uc_mem_read(
+            uc: *mut uc_engine,
+            address: u64,
+            bytes: *mut c_void,
+            size: usize,
+        ) -> uc_err;
         pub fn uc_reg_write(uc: *mut uc_engine, regid: c_int, value: *const c_void) -> uc_err;
         pub fn uc_reg_read(uc: *mut uc_engine, regid: c_int, value: *mut c_void) -> uc_err;
         pub fn uc_hook_add(
@@ -129,7 +137,10 @@ pub struct RunReport {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EmuError {
-    Unicorn { operation: &'static str, message: String },
+    Unicorn {
+        operation: &'static str,
+        message: String,
+    },
     Image(String),
     /// The app reached behavior this emulator does not implement yet.
     Unsupported(String),
@@ -156,6 +167,15 @@ pub struct Machine {
     host: HashMap<&'static str, HostFn>,
     host_calls: Vec<String>,
     stop: Option<Stop>,
+    runtime: Runtime,
+    data_next: u64,
+    singletons: HashMap<u64, u64>,
+    window_roots: HashMap<u64, u64>,
+    controller_views: HashMap<u64, u64>,
+    view_children: HashMap<u64, Vec<u64>>,
+    arrays: HashMap<u64, Vec<u64>>,
+    dictionaries: HashMap<u64, HashMap<u64, u64>>,
+    pc_override: Option<u64>,
 }
 
 impl Machine {
@@ -170,6 +190,15 @@ impl Machine {
             host: HashMap::new(),
             host_calls: Vec::new(),
             stop: None,
+            runtime: Runtime::default(),
+            data_next: DATA_BASE,
+            singletons: HashMap::new(),
+            window_roots: HashMap::new(),
+            controller_views: HashMap::new(),
+            view_children: HashMap::new(),
+            arrays: HashMap::new(),
+            dictionaries: HashMap::new(),
+            pc_override: None,
         }))
     }
 
@@ -177,7 +206,8 @@ impl Machine {
     pub fn reg(&self, regid: c_int) -> Result<u64, EmuError> {
         let mut value = 0u64;
         // SAFETY: `value` is 8 bytes, the size of every general and special register read here.
-        let err = unsafe { sys::uc_reg_read(self.uc, regid, &mut value as *mut u64 as *mut c_void) };
+        let err =
+            unsafe { sys::uc_reg_read(self.uc, regid, &mut value as *mut u64 as *mut c_void) };
         check("uc_reg_read", err)?;
         Ok(value)
     }
@@ -198,28 +228,485 @@ impl Machine {
     /// Reads the text of a CoreFoundation string object (`__CFString`). The character
     /// pointer is at offset 16 and the length at offset 24.
     pub fn read_cfstring(&self, object: u64) -> Result<String, EmuError> {
-        let data = self.read_u64(object + 16)?;
-        let len = self.read_u64(object + 24)?;
+        let data = self.read_u64(
+            object
+                .checked_add(16)
+                .ok_or_else(|| EmuError::Image("CFString address overflow".into()))?,
+        )?;
+        let len = self.read_u64(
+            object
+                .checked_add(24)
+                .ok_or_else(|| EmuError::Image("CFString address overflow".into()))?,
+        )?;
         if len > 4096 {
-            return Err(EmuError::Unsupported("string object is implausibly long".into()));
+            return Err(EmuError::Unsupported(
+                "string object is implausibly long".into(),
+            ));
         }
         let bytes = self.read_mem(data, len as usize)?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    pub fn read_cstring(&self, address: u64) -> Result<String, EmuError> {
+        let mut bytes = Vec::new();
+        for offset in 0..4096u64 {
+            let current = address
+                .checked_add(offset)
+                .ok_or_else(|| EmuError::Image("C string address overflow".into()))?;
+            let byte = self.read_mem(current, 1)?[0];
+            if byte == 0 {
+                return String::from_utf8(bytes)
+                    .map_err(|_| EmuError::Unsupported("C string is not UTF-8".into()));
+            }
+            bytes.push(byte);
+        }
+        Err(EmuError::Unsupported(
+            "C string exceeds the 4096-byte limit".into(),
+        ))
+    }
+
     /// Sets an emulated 64-bit register.
     pub fn set_reg(&mut self, regid: c_int, value: u64) -> Result<(), EmuError> {
         // SAFETY: `value` is a valid 8-byte source for the register write.
-        let err = unsafe { sys::uc_reg_write(self.uc, regid, &value as *const u64 as *const c_void) };
+        let err =
+            unsafe { sys::uc_reg_write(self.uc, regid, &value as *const u64 as *const c_void) };
         check("uc_reg_write", err)
     }
 
     fn write_mem(&mut self, address: u64, bytes: &[u8]) -> Result<(), EmuError> {
         // SAFETY: the pointer and length describe a live slice; the range was mapped earlier.
         let err = unsafe {
-            sys::uc_mem_write(self.uc, address, bytes.as_ptr() as *const c_void, bytes.len())
+            sys::uc_mem_write(
+                self.uc,
+                address,
+                bytes.as_ptr() as *const c_void,
+                bytes.len(),
+            )
         };
         check("uc_mem_write", err)
+    }
+
+    fn prepare_runtime(&mut self, image: &LoadedImage) -> Result<(), EmuError> {
+        self.map(DATA_BASE, DATA_SIZE)?;
+        self.data_next = DATA_BASE;
+        let mut objects = HashMap::<String, u64>::new();
+        let mut external_classes = Vec::new();
+        let mut runtime_image = image.clone();
+        for slot in image
+            .bind_slots
+            .iter()
+            .filter(|slot| is_data_symbol(&slot.symbol))
+        {
+            let object = match objects.get(&slot.symbol) {
+                Some(address) => *address,
+                None => {
+                    if self.data_next + DATA_OBJECT_SIZE > DATA_BASE + DATA_SIZE {
+                        return Err(EmuError::Image("too many data imports".into()));
+                    }
+                    let address = self.data_next;
+                    self.data_next += DATA_OBJECT_SIZE;
+                    objects.insert(slot.symbol.clone(), address);
+                    if let Some(name) = slot.symbol.strip_prefix("_OBJC_CLASS_$_") {
+                        external_classes.push((name.to_owned(), address));
+                    }
+                    address
+                }
+            };
+            self.write_mem(slot.address, &object.to_le_bytes())?;
+            let offset = slot
+                .address
+                .checked_sub(runtime_image.load_base)
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or_else(|| EmuError::Image("data import slot precedes image".into()))?;
+            let end = offset
+                .checked_add(8)
+                .ok_or_else(|| EmuError::Image("data import slot range overflow".into()))?;
+            let target = runtime_image
+                .memory
+                .get_mut(offset..end)
+                .ok_or_else(|| EmuError::Image("data import slot exceeds image".into()))?;
+            target.copy_from_slice(&object.to_le_bytes());
+        }
+        self.runtime = Runtime::from_image(&runtime_image, &external_classes)?;
+        Ok(())
+    }
+
+    fn allocate_instance(&mut self, class_address: u64) -> Result<u64, EmuError> {
+        let size = self.runtime.instance_size(class_address) as u64;
+        let size = size
+            .checked_add(15)
+            .map(|value| value & !15)
+            .ok_or_else(|| EmuError::Image("object size overflow".into()))?;
+        let end = self
+            .data_next
+            .checked_add(size)
+            .ok_or_else(|| EmuError::Image("object address overflow".into()))?;
+        if end > DATA_BASE + DATA_SIZE {
+            return Err(EmuError::Image("Objective-C object arena is full".into()));
+        }
+        let object = self.data_next;
+        self.data_next = end;
+        self.write_mem(object, &class_address.to_le_bytes())?;
+        self.runtime.add_instance(object, class_address);
+        Ok(object)
+    }
+
+    pub(crate) fn objc_get_class(&self, name_pointer: u64) -> Result<u64, EmuError> {
+        let name = self.read_cstring(name_pointer)?;
+        Ok(self.runtime.class_address(&name).unwrap_or(0))
+    }
+
+    pub(crate) fn objc_get_metaclass(&self, name_pointer: u64) -> Result<u64, EmuError> {
+        let name = self.read_cstring(name_pointer)?;
+        Ok(self
+            .runtime
+            .class_address(&name)
+            .and_then(|address| self.runtime.metaclass(address))
+            .unwrap_or(0))
+    }
+
+    pub(crate) fn objc_register_selector(&self, name_pointer: u64) -> Result<u64, EmuError> {
+        let name = self.read_cstring(name_pointer)?;
+        Ok(self.runtime.selector_address(&name).unwrap_or(name_pointer))
+    }
+
+    pub(crate) fn objc_set_property_nonatomic(&mut self) -> Result<u64, EmuError> {
+        let object = self.arg(0)?;
+        let value = self.arg(2)?;
+        let offset = self.arg(3)? as i64;
+        if object == 0 {
+            return Ok(0);
+        }
+        let address = object
+            .checked_add_signed(offset)
+            .ok_or_else(|| EmuError::Image("Objective-C property address overflow".into()))?;
+        self.write_mem(address, &value.to_le_bytes())?;
+        Ok(0)
+    }
+
+    pub(crate) fn objc_msg_send(&mut self) -> Result<u64, EmuError> {
+        let receiver = self.arg(0)?;
+        let selector_pointer = self.arg(1)?;
+        self.dispatch_objc_message(receiver, selector_pointer, None)
+    }
+
+    pub(crate) fn objc_msg_send_super2(&mut self) -> Result<u64, EmuError> {
+        let super_info = self.arg(0)?;
+        let receiver = self.read_u64(super_info)?;
+        let current_class = self.read_u64(
+            super_info
+                .checked_add(8)
+                .ok_or_else(|| EmuError::Image("objc_super address overflow".into()))?,
+        )?;
+        let start = self
+            .runtime
+            .superclass(current_class)
+            .unwrap_or(current_class);
+        self.dispatch_objc_message(receiver, self.arg(1)?, Some(start))
+    }
+
+    fn dispatch_objc_message(
+        &mut self,
+        receiver: u64,
+        selector_pointer: u64,
+        start_class: Option<u64>,
+    ) -> Result<u64, EmuError> {
+        if receiver == 0 {
+            return Ok(0);
+        }
+        let selector = self.read_cstring(selector_pointer)?;
+        let receiver_is_class = self.runtime.class_name(receiver).is_some();
+        let class_address = if receiver_is_class {
+            receiver
+        } else if let Some(class_address) = self.runtime.instance_class(receiver) {
+            class_address
+        } else {
+            self.read_u64(receiver)
+                .ok()
+                .filter(|address| self.runtime.class_name(*address).is_some())
+                .unwrap_or(0)
+        };
+        let class_name = self
+            .runtime
+            .class_name(class_address)
+            .unwrap_or("<unknown class>")
+            .to_owned();
+        let lookup_class = start_class.unwrap_or(class_address);
+        if let Some(implementation) =
+            self.runtime
+                .method(lookup_class, &selector, receiver_is_class)
+        {
+            if !receiver_is_class {
+                self.set_reg(sys::REG_X0, receiver)?;
+            }
+            self.pc_override = Some(implementation);
+            return Ok(0);
+        }
+
+        if !receiver_is_class && matches!(class_name.as_str(), "NSArray" | "NSMutableArray") {
+            match selector.as_str() {
+                "addObject:" => {
+                    let value = self.arg(2)?;
+                    self.arrays.entry(receiver).or_default().push(value);
+                    return Ok(0);
+                }
+                "objectAtIndex:" => {
+                    let index = usize::try_from(self.arg(2)?).map_err(|_| {
+                        EmuError::Unsupported("NSArray index does not fit host size".into())
+                    })?;
+                    return self
+                        .arrays
+                        .get(&receiver)
+                        .and_then(|items| items.get(index))
+                        .copied()
+                        .ok_or_else(|| {
+                            EmuError::Unsupported(format!("NSArray index {index} is out of bounds"))
+                        });
+                }
+                "count" => {
+                    return Ok(self.arrays.get(&receiver).map_or(0, |items| items.len()) as u64)
+                }
+                "removeAllObjects" => {
+                    self.arrays.entry(receiver).or_default().clear();
+                    return Ok(0);
+                }
+                "containsObject:" => {
+                    let item = self.arg(2)?;
+                    return Ok(u64::from(
+                        self.arrays
+                            .get(&receiver)
+                            .is_some_and(|items| items.contains(&item)),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if !receiver_is_class
+            && matches!(class_name.as_str(), "NSDictionary" | "NSMutableDictionary")
+        {
+            match selector.as_str() {
+                "setObject:forKey:" => {
+                    let value = self.arg(2)?;
+                    let key = self.arg(3)?;
+                    self.dictionaries
+                        .entry(receiver)
+                        .or_default()
+                        .insert(key, value);
+                    return Ok(0);
+                }
+                "objectForKey:" => {
+                    let key = self.arg(2)?;
+                    return Ok(self
+                        .dictionaries
+                        .get(&receiver)
+                        .and_then(|items| items.get(&key))
+                        .copied()
+                        .unwrap_or(0));
+                }
+                "count" => {
+                    return Ok(self
+                        .dictionaries
+                        .get(&receiver)
+                        .map_or(0, |items| items.len()) as u64)
+                }
+                "removeAllObjects" => {
+                    self.dictionaries.entry(receiver).or_default().clear();
+                    return Ok(0);
+                }
+                _ => {}
+            }
+        }
+
+        if receiver_is_class
+            && matches!(
+                selector.as_str(),
+                "alloc"
+                    | "new"
+                    | "buttonWithType:"
+                    | "array"
+                    | "arrayWithObject:"
+                    | "arrayWithCapacity:"
+                    | "dictionary"
+                    | "dictionaryWithCapacity:"
+                    | "imageNamed:"
+                    | "imageNamed:inBundle:compatibleWithTraitCollection:"
+                    | "colorWithWhite:alpha:"
+                    | "colorWithRed:green:blue:alpha:"
+                    | "fontWithName:size:"
+                    | "systemFontOfSize:"
+                    | "boldSystemFontOfSize:"
+            )
+        {
+            let object = self.allocate_instance(receiver)?;
+            if matches!(
+                selector.as_str(),
+                "array" | "arrayWithObject:" | "arrayWithCapacity:"
+            ) {
+                let mut values = Vec::new();
+                if selector == "arrayWithObject:" {
+                    values.push(self.arg(2)?);
+                }
+                self.arrays.insert(object, values);
+            } else if matches!(selector.as_str(), "dictionary" | "dictionaryWithCapacity:") {
+                self.dictionaries.insert(object, HashMap::new());
+            }
+            return Ok(object);
+        }
+        if !receiver_is_class
+            && (selector == "init"
+                || selector.starts_with("initWith")
+                || matches!(
+                    selector.as_str(),
+                    "retain" | "autorelease" | "retainAutoreleasedReturnValue" | "copy"
+                ))
+        {
+            return Ok(receiver);
+        }
+        if selector == "release" || selector == "dealloc" {
+            return Ok(0);
+        }
+        if selector == "class" && !receiver_is_class {
+            return Ok(class_address);
+        }
+        if selector == "isKindOfClass:" && !receiver_is_class {
+            let expected = self.arg(2)?;
+            return Ok(u64::from(self.runtime.is_subclass(class_address, expected)));
+        }
+        if selector == "respondsToSelector:" && !receiver_is_class {
+            let name = self.read_cstring(self.arg(2)?)?;
+            return Ok(u64::from(
+                self.runtime.method(class_address, &name, false).is_some(),
+            ));
+        }
+        if selector == "setRootViewController:" && !receiver_is_class {
+            self.window_roots.insert(receiver, self.arg(2)?);
+            return Ok(0);
+        }
+        if selector == "view" && !receiver_is_class {
+            let controller_class = self.runtime.class_address("UIViewController");
+            if controller_class.is_some_and(|class| self.runtime.is_subclass(class_address, class))
+            {
+                if let Some(view) = self.controller_views.get(&receiver) {
+                    return Ok(*view);
+                }
+                let view_class = self.runtime.class_address("UIView").ok_or_else(|| {
+                    EmuError::Unsupported("UIKit class UIView is unavailable".into())
+                })?;
+                let view = self.allocate_instance(view_class)?;
+                self.controller_views.insert(receiver, view);
+                return Ok(view);
+            }
+        }
+        if receiver_is_class
+            && matches!(
+                selector.as_str(),
+                "mainScreen"
+                    | "sharedApplication"
+                    | "currentDevice"
+                    | "clearColor"
+                    | "whiteColor"
+                    | "blackColor"
+                    | "redColor"
+                    | "grayColor"
+                    | "darkGrayColor"
+            )
+        {
+            if let Some(object) = self.singletons.get(&receiver) {
+                return Ok(*object);
+            }
+            let object = self.allocate_instance(receiver)?;
+            self.singletons.insert(receiver, object);
+            return Ok(object);
+        }
+        if matches!(
+            selector.as_str(),
+            "addSubview:"
+                | "insertSubview:atIndex:"
+                | "removeFromSuperview"
+                | "bringSubviewToFront:"
+                | "sendSubviewToBack:"
+                | "setNeedsLayout"
+                | "layoutIfNeeded"
+                | "setNeedsDisplay"
+                | "viewDidLoad"
+                | "viewWillAppear:"
+                | "viewDidAppear:"
+                | "viewWillDisappear:"
+                | "viewDidDisappear:"
+                | "makeKeyAndVisible"
+                | "setDelegate:"
+                | "setDataSource:"
+                | "addTarget:action:forControlEvents:"
+                | "addGestureRecognizer:"
+                | "becomeFirstResponder"
+                | "resignFirstResponder"
+        ) || selector.starts_with("set") && selector.ends_with(':')
+        {
+            if selector == "addSubview:" && !receiver_is_class {
+                let child = self.arg(2)?;
+                self.view_children.entry(receiver).or_default().push(child);
+            }
+            if selector == "makeKeyAndVisible" {
+                if let Some(root) = self.window_roots.get(&receiver).copied() {
+                    if let Some(class_address) = self.runtime.instance_class(root) {
+                        if let (Some(selector), Some(implementation)) = (
+                            self.runtime.selector_address("viewDidLoad"),
+                            self.runtime.method(class_address, "viewDidLoad", false),
+                        ) {
+                            self.set_reg(sys::REG_X0, root)?;
+                            self.set_reg(sys::REG_X0 + 1, selector)?;
+                            self.pc_override = Some(implementation);
+                        }
+                    }
+                }
+            }
+            return Ok(0);
+        }
+        if matches!(
+            selector.as_str(),
+            "bounds" | "frame" | "isPad" | "userInterfaceIdiom"
+        ) {
+            self.set_reg(sys::REG_X0 + 1, 0)?;
+            return Ok(0);
+        }
+        Err(EmuError::Unsupported(format!(
+            "Objective-C message {class_name} {selector} is not implemented"
+        )))
+    }
+
+    fn start_application(&mut self, delegate_name: &str) -> Result<u64, EmuError> {
+        let class_address = self.runtime.class_address(delegate_name).ok_or_else(|| {
+            EmuError::Unsupported(format!(
+                "application delegate class {delegate_name} was not found"
+            ))
+        })?;
+        let selector = "application:didFinishLaunchingWithOptions:";
+        let selector_address = self.runtime.selector_address(selector).ok_or_else(|| {
+            EmuError::Unsupported(format!(
+                "application delegate does not implement {selector}"
+            ))
+        })?;
+        let implementation = self
+            .runtime
+            .method(class_address, selector, false)
+            .ok_or_else(|| {
+                EmuError::Unsupported(format!(
+                    "application delegate does not implement {selector}"
+                ))
+            })?;
+        let delegate = self.allocate_instance(class_address)?;
+        let application = self
+            .runtime
+            .class_address("UIApplication")
+            .map(|class| self.allocate_instance(class))
+            .transpose()?
+            .unwrap_or(0);
+        self.set_reg(sys::REG_X0, delegate)?;
+        self.set_reg(sys::REG_X0 + 1, selector_address)?;
+        self.set_reg(sys::REG_X0 + 2, application)?;
+        self.set_reg(sys::REG_X0 + 3, 0)?;
+        self.pc_override = Some(implementation);
+        Ok(0)
     }
 
     fn map(&mut self, address: u64, size: u64) -> Result<(), EmuError> {
@@ -233,9 +720,8 @@ impl Machine {
     pub fn read_mem(&self, address: u64, len: usize) -> Result<Vec<u8>, EmuError> {
         let mut out = vec![0u8; len];
         // SAFETY: `out` has exactly `len` writable bytes.
-        let err = unsafe {
-            sys::uc_mem_read(self.uc, address, out.as_mut_ptr() as *mut c_void, len)
-        };
+        let err =
+            unsafe { sys::uc_mem_read(self.uc, address, out.as_mut_ptr() as *mut c_void, len) };
         check("uc_mem_read", err)?;
         Ok(out)
     }
@@ -294,10 +780,30 @@ extern "C" fn on_stub_instruction(
 
     match host_fn(machine) {
         Ok(value) => {
-            machine.host_calls.push(symbol);
-            let _ = machine.set_reg(sys::REG_X0, value);
-            // Return to the caller: the link register holds the return address.
-            let _ = machine.set_reg(sys::REG_PC, caller);
+            if symbol != "_objc_msgSend" && symbol != "_objc_msgSendSuper2" {
+                machine.host_calls.push(symbol);
+            }
+            let next_pc = match machine.pc_override.take() {
+                Some(address) => address,
+                None => {
+                    if let Err(error) = machine.set_reg(sys::REG_X0, value) {
+                        machine.stop = Some(Stop::Fault {
+                            pc: address,
+                            message: error.to_string(),
+                        });
+                        machine.stop_emulation();
+                        return;
+                    }
+                    caller
+                }
+            };
+            if let Err(error) = machine.set_reg(sys::REG_PC, next_pc) {
+                machine.stop = Some(Stop::Fault {
+                    pc: address,
+                    message: error.to_string(),
+                });
+                machine.stop_emulation();
+            }
         }
         Err(error) => {
             machine.stop = Some(Stop::Fault {
@@ -327,34 +833,7 @@ pub fn run(
     let image_size = round_up(image.memory.len() as u64);
     machine.map(image.load_base, image_size)?;
     machine.write_mem(image.load_base, &image.memory)?;
-
-    // Data imports are variables, not code. Their slots point at zeroed objects in
-    // emulated memory; the same symbol shares one object.
-    let data_slots: Vec<_> = image
-        .bind_slots
-        .iter()
-        .filter(|slot| is_data_symbol(&slot.symbol))
-        .collect();
-    if !data_slots.is_empty() {
-        machine.map(DATA_BASE, DATA_SIZE)?;
-        let mut objects: HashMap<&str, u64> = HashMap::new();
-        let mut next = DATA_BASE;
-        for slot in data_slots {
-            let object = match objects.get(slot.symbol.as_str()) {
-                Some(address) => *address,
-                None => {
-                    if next + DATA_OBJECT_SIZE > DATA_BASE + DATA_SIZE {
-                        return Err(EmuError::Image("too many data imports".into()));
-                    }
-                    let address = next;
-                    next += DATA_OBJECT_SIZE;
-                    objects.insert(slot.symbol.as_str(), address);
-                    address
-                }
-            };
-            machine.write_mem(slot.address, &object.to_le_bytes())?;
-        }
-    }
+    machine.prepare_runtime(image)?;
 
     // Import stubs: one trap instruction per slot, under a code hook.
     let mut stub_range = None;
@@ -461,7 +940,13 @@ mod tests {
     ///   ret                  ; return to the exit address
     ///   .quad STUB
     fn program() -> Vec<u8> {
-        let words: [u32; 5] = [0xaa1e_03e9, 0x5800_0090, 0xd63f_0200, 0xaa09_03fe, 0xd65f_03c0];
+        let words: [u32; 5] = [
+            0xaa1e_03e9,
+            0x5800_0090,
+            0xd63f_0200,
+            0xaa09_03fe,
+            0xd65f_03c0,
+        ];
         let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         bytes.extend_from_slice(&STUB.to_le_bytes());
         bytes
@@ -487,6 +972,8 @@ mod tests {
                 weak: false,
             }],
             unresolved_symbols: vec!["_test_import".into()],
+
+            sections: Vec::new(),
             bind_slots: Vec::new(),
         }
     }
@@ -541,6 +1028,8 @@ mod tests {
             binds_applied: 1,
             stubs: Vec::new(),
             unresolved_symbols: Vec::new(),
+
+            sections: Vec::new(),
             bind_slots: vec![BindSlot {
                 address: slot,
                 symbol: "_OBJC_CLASS_$_Foo".into(),

@@ -111,6 +111,16 @@ pub struct LoadedSegment {
     pub initial_protection: u32,
 }
 
+/// A section's location after its containing image has been slid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedSection {
+    pub name: String,
+    pub segment_name: String,
+    pub address: u64,
+    pub memory_offset: usize,
+    pub size: usize,
+}
+
 /// A controlled stub slot assigned to one unresolved symbol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportStub {
@@ -141,6 +151,7 @@ pub struct LoadedImage {
     pub entry_address: Option<u64>,
     pub memory: Vec<u8>,
     pub segments: Vec<LoadedSegment>,
+    pub sections: Vec<LoadedSection>,
     pub rebases_applied: usize,
     pub binds_applied: usize,
     pub stubs: Vec<ImportStub>,
@@ -188,6 +199,7 @@ pub fn map_arm64(bytes: &[u8], options: &LoadOptions) -> Result<LoadedImage, Loa
         entry_address: entry_address(slice, load_base, preferred_base)?,
         memory: vec![0; image_size],
         segments,
+        sections: map_sections(slice, preferred_base, load_base)?,
         rebases_applied: 0,
         binds_applied: 0,
         stubs: Vec::new(),
@@ -229,14 +241,48 @@ pub fn map_arm64(bytes: &[u8], options: &LoadOptions) -> Result<LoadedImage, Loa
             return Err(LoadError::Unsupported("LC_DYLD_CHAINED_FIXUPS"));
         }
         image.rebases_applied = apply_rebases(slice, slice_bytes, info, slide, &mut image.memory)?;
-        let (stubs, unresolved, bind_count) =
-            apply_binds(slice, slice_bytes, info, options, &mut image.memory, &mut image.bind_slots)?;
+        let (stubs, unresolved, bind_count) = apply_binds(
+            slice,
+            slice_bytes,
+            info,
+            options,
+            &mut image.memory,
+            &mut image.bind_slots,
+        )?;
         image.stubs = stubs;
         image.unresolved_symbols = unresolved;
         image.binds_applied = bind_count;
     }
 
     Ok(image)
+}
+
+fn map_sections(
+    slice: &Slice,
+    preferred_base: u64,
+    load_base: u64,
+) -> Result<Vec<LoadedSection>, LoadError> {
+    slice
+        .sections
+        .iter()
+        .map(|section| {
+            let relative = section
+                .address
+                .checked_sub(preferred_base)
+                .ok_or(LoadError::InvalidImage("section precedes image base"))?;
+            Ok(LoadedSection {
+                name: section.name.clone(),
+                segment_name: section.segment_name.clone(),
+                address: load_base
+                    .checked_add(relative)
+                    .ok_or(LoadError::InvalidImage("loaded section address overflow"))?,
+                memory_offset: usize::try_from(relative)
+                    .map_err(|_| LoadError::InvalidImage("section offset does not fit memory"))?,
+                size: usize::try_from(section.size)
+                    .map_err(|_| LoadError::InvalidImage("section size does not fit memory"))?,
+            })
+        })
+        .collect()
 }
 
 fn map_segments(

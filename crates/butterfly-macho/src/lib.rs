@@ -161,6 +161,15 @@ pub struct Segment {
     pub initprot: u32,
 }
 
+/// One section declared inside an `LC_SEGMENT_64` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Section {
+    pub name: String,
+    pub segment_name: String,
+    pub address: u64,
+    pub size: u64,
+}
+
 /// Opcode-stream locations from LC_DYLD_INFO / LC_DYLD_INFO_ONLY.
 /// Offsets are relative to the start of the thin image, like `fileoff`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -197,6 +206,8 @@ pub struct Slice {
     pub imports: Vec<String>,
     /// Segments in load-command order (the order dyld fixup opcodes index into).
     pub segments: Vec<Segment>,
+    /// Sections in load-command order, including Objective-C metadata sections.
+    pub sections: Vec<Section>,
     /// Rebase and bind opcode streams, if the image uses LC_DYLD_INFO(_ONLY).
     pub dyld_info: Option<DyldInfo>,
     /// Entry point offset from LC_MAIN, relative to the __TEXT segment's vmaddr.
@@ -496,6 +507,7 @@ fn parse_thin(bytes: &[u8], endian: Endian) -> Result<Slice, ParseError> {
     let mut encryption = None;
     let mut symtab: Option<(usize, usize, usize, usize)> = None;
     let mut segments = Vec::new();
+    let mut sections = Vec::new();
     let mut dyld_info = None;
     let mut entry_offset = None;
     for _ in 0..ncmds {
@@ -589,7 +601,7 @@ fn parse_thin(bytes: &[u8], endian: Endian) -> Result<Slice, ParseError> {
                     "section table extends beyond segment command",
                 ));
             }
-            vmaddr
+            let vm_end = vmaddr
                 .checked_add(vmsize)
                 .ok_or(ParseError::InvalidLoadCommand(
                     "segment virtual range overflow",
@@ -604,8 +616,38 @@ fn parse_thin(bytes: &[u8], endian: Endian) -> Result<Slice, ParseError> {
                     "segment file range is outside the Mach-O image",
                 ));
             }
+            let segment_name = String::from_utf8_lossy(&payload[8..8 + name_end]).into_owned();
+            for index in 0..section_count {
+                let start = SEGMENT_64_SIZE + index * SECTION_64_SIZE;
+                let section = &payload[start..start + SECTION_64_SIZE];
+                let section_name_end = section[..16]
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(16);
+                let section_segment_end = section[16..32]
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(16);
+                let section_address = endian.u64(&section[32..40])?;
+                let section_size = endian.u64(&section[40..48])?;
+                let section_end = section_address.checked_add(section_size).ok_or(
+                    ParseError::InvalidLoadCommand("section virtual range overflow"),
+                )?;
+                if section_address < vmaddr || section_end > vm_end {
+                    return Err(ParseError::InvalidLoadCommand(
+                        "section extends beyond its segment",
+                    ));
+                }
+                sections.push(Section {
+                    name: String::from_utf8_lossy(&section[..section_name_end]).into_owned(),
+                    segment_name: String::from_utf8_lossy(&section[16..16 + section_segment_end])
+                        .into_owned(),
+                    address: section_address,
+                    size: section_size,
+                });
+            }
             segments.push(Segment {
-                name: String::from_utf8_lossy(&payload[8..8 + name_end]).into_owned(),
+                name: segment_name,
                 vmaddr,
                 vmsize,
                 fileoff,
@@ -701,6 +743,7 @@ fn parse_thin(bytes: &[u8], endian: Endian) -> Result<Slice, ParseError> {
         encryption,
         imports,
         segments,
+        sections,
         dyld_info,
         entry_offset,
         offset: 0,
