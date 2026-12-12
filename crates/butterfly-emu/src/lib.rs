@@ -76,6 +76,10 @@ const STACK_BASE: u64 = 0x0000_7fff_0000_0000;
 const STACK_SIZE: u64 = 0x0010_0000;
 /// Execution stops when the image returns here, so `main` returning ends the run.
 const EXIT_ADDRESS: u64 = 0x0000_6000_0000_0000;
+/// Zeroed objects for data imports (class objects, runtime variables) live here.
+const DATA_BASE: u64 = 0x0000_5000_0000_0000;
+const DATA_SIZE: u64 = 0x0001_0000;
+const DATA_OBJECT_SIZE: u64 = 64;
 /// `brk #0`: traps if a stub is ever executed without the host intercepting it.
 const BRK_0: u32 = 0xd420_0000;
 
@@ -119,6 +123,8 @@ pub struct RunReport {
     /// Symbols whose host implementations ran, in call order.
     pub host_calls: Vec<String>,
     pub final_pc: u64,
+    /// The value in x0 when execution stopped.
+    pub return_value: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,6 +328,34 @@ pub fn run(
     machine.map(image.load_base, image_size)?;
     machine.write_mem(image.load_base, &image.memory)?;
 
+    // Data imports are variables, not code. Their slots point at zeroed objects in
+    // emulated memory; the same symbol shares one object.
+    let data_slots: Vec<_> = image
+        .bind_slots
+        .iter()
+        .filter(|slot| is_data_symbol(&slot.symbol))
+        .collect();
+    if !data_slots.is_empty() {
+        machine.map(DATA_BASE, DATA_SIZE)?;
+        let mut objects: HashMap<&str, u64> = HashMap::new();
+        let mut next = DATA_BASE;
+        for slot in data_slots {
+            let object = match objects.get(slot.symbol.as_str()) {
+                Some(address) => *address,
+                None => {
+                    if next + DATA_OBJECT_SIZE > DATA_BASE + DATA_SIZE {
+                        return Err(EmuError::Image("too many data imports".into()));
+                    }
+                    let address = next;
+                    next += DATA_OBJECT_SIZE;
+                    objects.insert(slot.symbol.as_str(), address);
+                    address
+                }
+            };
+            machine.write_mem(slot.address, &object.to_le_bytes())?;
+        }
+    }
+
     // Import stubs: one trap instruction per slot, under a code hook.
     let mut stub_range = None;
     if !stubs.is_empty() {
@@ -390,17 +424,31 @@ pub fn run(
         }
     };
 
+    let return_value = machine.reg(sys::REG_X0).unwrap_or(0);
     Ok(RunReport {
         stop,
         host_calls: std::mem::take(&mut machine.host_calls),
         final_pc,
+        return_value,
     })
+}
+
+/// Imports that name data rather than code: Objective-C class and metaclass objects,
+/// runtime structures, and C variables the app reads.
+fn is_data_symbol(name: &str) -> bool {
+    name.starts_with("_OBJC_CLASS_$_")
+        || name.starts_with("_OBJC_METACLASS_$_")
+        || name.starts_with("__objc_")
+        || name.starts_with("___CFConstantStringClassReference")
+        || name.starts_with("_kCF")
+        || name == "__DefaultRuneLocale"
+        || name == "___stack_chk_guard"
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use butterfly_macho::loader::{ImportStub, LoadedImage};
+    use butterfly_macho::loader::{BindSlot, ImportStub, LoadedImage};
 
     const CODE_BASE: u64 = 0x1000;
     const STUB: u64 = 0x7000_0000_0000;
@@ -439,6 +487,7 @@ mod tests {
                 weak: false,
             }],
             unresolved_symbols: vec!["_test_import".into()],
+            bind_slots: Vec::new(),
         }
     }
 
@@ -465,5 +514,43 @@ mod tests {
             other => panic!("expected an unimplemented import, got {other:?}"),
         }
         assert!(report.host_calls.is_empty());
+    }
+
+    /// Loads a data import through its slot: `ldr x16, slot; ldr x0, [x16]; ret`.
+    fn data_program(slot: u64) -> Vec<u8> {
+        let words: [u32; 3] = [0x5800_0070, 0xf940_0200, 0xd65f_03c0];
+        let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bytes.extend_from_slice(&slot.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn data_import_slot_points_at_an_object_in_emulated_memory() {
+        let slot = CODE_BASE + 0x100;
+        let code = data_program(slot);
+        let mut memory = vec![0u8; 0x1000];
+        memory[..code.len()].copy_from_slice(&code);
+        let image = LoadedImage {
+            preferred_base: CODE_BASE,
+            load_base: CODE_BASE,
+            slide: 0,
+            entry_address: Some(CODE_BASE),
+            memory,
+            segments: Vec::new(),
+            rebases_applied: 0,
+            binds_applied: 1,
+            stubs: Vec::new(),
+            unresolved_symbols: Vec::new(),
+            bind_slots: vec![BindSlot {
+                address: slot,
+                symbol: "_OBJC_CLASS_$_Foo".into(),
+                library: "/test".into(),
+                value: STUB,
+            }],
+        };
+
+        let report = run(&image, &[], HashMap::new(), Limits::default()).unwrap();
+        assert_eq!(report.stop, Stop::Returned);
+        assert_eq!(report.return_value, DATA_BASE);
     }
 }

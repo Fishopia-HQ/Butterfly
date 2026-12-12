@@ -120,6 +120,17 @@ pub struct ImportStub {
     pub weak: bool,
 }
 
+/// A pointer-sized slot the loader filled with an import's address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindSlot {
+    /// Address of the slot in the loaded image.
+    pub address: u64,
+    pub symbol: String,
+    pub library: String,
+    /// The value written into the slot (the import stub, plus any addend).
+    pub value: u64,
+}
+
 /// Mapped bytes and fixup results. This is data for a future emulator, not
 /// executable memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +145,8 @@ pub struct LoadedImage {
     pub binds_applied: usize,
     pub stubs: Vec<ImportStub>,
     pub unresolved_symbols: Vec<String>,
+    /// Every slot the loader filled with an import address, in fixup order.
+    pub bind_slots: Vec<BindSlot>,
 }
 
 /// Selects the arm64 image, maps its segments, applies classic rebase/bind
@@ -179,6 +192,7 @@ pub fn map_arm64(bytes: &[u8], options: &LoadOptions) -> Result<LoadedImage, Loa
         binds_applied: 0,
         stubs: Vec::new(),
         unresolved_symbols: Vec::new(),
+        bind_slots: Vec::new(),
     };
 
     for segment in slice
@@ -216,7 +230,7 @@ pub fn map_arm64(bytes: &[u8], options: &LoadOptions) -> Result<LoadedImage, Loa
         }
         image.rebases_applied = apply_rebases(slice, slice_bytes, info, slide, &mut image.memory)?;
         let (stubs, unresolved, bind_count) =
-            apply_binds(slice, slice_bytes, info, options, &mut image.memory)?;
+            apply_binds(slice, slice_bytes, info, options, &mut image.memory, &mut image.bind_slots)?;
         image.stubs = stubs;
         image.unresolved_symbols = unresolved;
         image.binds_applied = bind_count;
@@ -535,6 +549,7 @@ fn apply_binds(
     info: &DyldInfo,
     options: &LoadOptions,
     memory: &mut [u8],
+    slots: &mut Vec<BindSlot>,
 ) -> Result<(Vec<ImportStub>, Vec<String>, usize), LoadError> {
     let mut stubs = Vec::new();
     let mut unresolved = Vec::new();
@@ -609,6 +624,7 @@ fn apply_binds(
                         &mut stubs,
                         &mut unresolved,
                         &mut stub_addresses,
+                        slots,
                     )?;
                     state.segment_offset = checked_add(state.segment_offset, POINTER_SIZE)?;
                     count = checked_increment(count)?;
@@ -622,6 +638,7 @@ fn apply_binds(
                         &mut stubs,
                         &mut unresolved,
                         &mut stub_addresses,
+                        slots,
                     )?;
                     state.segment_offset = checked_add(
                         state.segment_offset,
@@ -638,6 +655,7 @@ fn apply_binds(
                         &mut stubs,
                         &mut unresolved,
                         &mut stub_addresses,
+                        slots,
                     )?;
                     let skip = u64::from(immediate + 1)
                         .checked_mul(POINTER_SIZE)
@@ -657,6 +675,7 @@ fn apply_binds(
                             &mut stubs,
                             &mut unresolved,
                             &mut stub_addresses,
+                            slots,
                         )?;
                         state.segment_offset = checked_add(state.segment_offset, POINTER_SIZE)?
                             .checked_add(skip)
@@ -689,6 +708,7 @@ fn bind_one(
     stubs: &mut Vec<ImportStub>,
     unresolved: &mut Vec<String>,
     stub_addresses: &mut BTreeMap<(String, String), u64>,
+    slots: &mut Vec<BindSlot>,
 ) -> Result<(), LoadError> {
     if state.bind_type != BIND_TYPE_POINTER {
         return Err(LoadError::Unsupported("non-pointer bind type"));
@@ -746,6 +766,12 @@ fn bind_one(
         .get_mut(location..end)
         .ok_or(LoadError::InvalidImage("bind location exceeds image"))?;
     slot.copy_from_slice(&target.to_le_bytes());
+    slots.push(BindSlot {
+        address: segment.vmaddr.wrapping_add(state.segment_offset),
+        symbol: symbol.clone(),
+        library: library.clone(),
+        value: target,
+    });
     Ok(())
 }
 
