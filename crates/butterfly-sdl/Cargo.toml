@@ -1,0 +1,10 @@
+[package]
+name = "butterfly-sdl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SDL2 window, drawing, and input backend for butterfly-core"
+
+[dependencies]
+butterfly-core = { path = "../butterfly-core" }
+sdl2 = { version = "0.37", features = ["ttf"] }

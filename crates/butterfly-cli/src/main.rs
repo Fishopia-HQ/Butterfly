@@ -1,0 +1,465 @@
+//! `butterfly` command-line tool.
+//!
+//!   butterfly check <app-dir>                validate butterfly.toml
+//!   butterfly preview <app-dir>              lay out the demo screen and print it as text
+//!   butterfly build <app-dir>                compile an app to build/<name>/<name>
+//!   butterfly run <app-dir> [--build-only]   build the app, then launch it
+//!
+//! Building needs `swiftc` on PATH, plus SDL2 and SDL2_ttf visible to pkg-config.
+
+use butterfly_core::{Backend, Rect, TextBackend, ViewKind, ViewTree};
+use serde::Deserialize;
+use std::error::Error;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
+
+const USAGE: &str =
+    "usage: butterfly <check|preview|build|run> <app-dir> [--build-only]\n       butterfly doctor";
+
+#[derive(Debug, Deserialize)]
+struct Manifest {
+    app: AppSection,
+}
+
+#[derive(Debug, Deserialize)]
+struct AppSection {
+    name: String,
+    bundle_id: String,
+    entry: String,
+    #[serde(default = "default_version")]
+    version: String,
+}
+
+fn default_version() -> String {
+    "0.1.0".to_string()
+}
+
+fn load_manifest(dir: &Path) -> Result<Manifest, Box<dyn Error>> {
+    let path = dir.join("butterfly.toml");
+    let text =
+        fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let manifest: Manifest = toml::from_str(&text)?;
+    validate(&manifest, dir)?;
+    Ok(manifest)
+}
+
+fn validate(m: &Manifest, dir: &Path) -> Result<(), Box<dyn Error>> {
+    if m.app.name.trim().is_empty() {
+        return Err("app.name must not be empty".into());
+    }
+    let valid_bundle = m.app.bundle_id.split('.').count() >= 2
+        && m.app
+            .bundle_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    if !valid_bundle {
+        return Err(format!("invalid bundle_id: {}", m.app.bundle_id).into());
+    }
+    let entry: PathBuf = dir.join(&m.app.entry);
+    if !entry.is_file() {
+        return Err(format!("entry file not found: {}", entry.display()).into());
+    }
+    Ok(())
+}
+
+/// The demo screen used until the Swift side can drive the tree itself.
+fn demo_tree() -> Result<ViewTree, Box<dyn Error>> {
+    let mut tree = ViewTree::new();
+    let root = tree.create(ViewKind::Container);
+    let label = tree.create(ViewKind::Label {
+        text: "Hello, Butterfly".into(),
+    });
+    let button = tree.create(ViewKind::Button {
+        title: "Tap me".into(),
+    });
+    tree.add_subview(root, label)?;
+    tree.add_subview(root, button)?;
+    tree.set_root(root)?;
+    tree.layout(Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 390.0,
+        height: 844.0,
+    })?;
+    Ok(tree)
+}
+
+/// The Butterfly repository root. Found at compile time from this crate's location,
+/// so `butterfly build` must be run from a build of this repository.
+fn repo_root() -> Result<PathBuf, Box<dyn Error>> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    root.canonicalize()
+        .map_err(|e| format!("cannot find the Butterfly repository: {e}").into())
+}
+
+/// Collects every `.swift` file under `dir` (recursively), sorted for stable builds.
+fn swift_sources(dir: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
+        for entry in fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))? {
+            let path = entry?.path();
+            if path.is_dir() {
+                walk(&path, out)?;
+            } else if path.extension() == Some(OsStr::new("swift")) {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(dir, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+/// Directories that hold a Swift toolchain or the libraries it needs on this machine.
+/// Checked in order: BUTTERFLY_SWIFT_BIN, the PATH, then common install locations.
+/// Returns (extra PATH entries, extra LD_LIBRARY_PATH entries).
+fn toolchain_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut bin_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(dir) = std::env::var("BUTTERFLY_SWIFT_BIN") {
+        bin_dirs.push(PathBuf::from(dir));
+    }
+    for candidate in [
+        format!("{home}/.local/share/swift/usr/bin"),
+        "/opt/swift/usr/bin".to_string(),
+        "/usr/share/swift/usr/bin".to_string(),
+    ] {
+        let dir = PathBuf::from(candidate);
+        if dir.join("swiftc").is_file() {
+            bin_dirs.push(dir);
+        }
+    }
+
+    let mut lib_dirs: Vec<PathBuf> = Vec::new();
+    for candidate in [
+        format!("{home}/.local/lib"),
+        "/usr/local/lib".to_string(),
+    ] {
+        let dir = PathBuf::from(candidate);
+        if dir.join("libncurses.so.6").exists() {
+            lib_dirs.push(dir);
+        }
+    }
+    (bin_dirs, lib_dirs)
+}
+
+/// The PATH and LD_LIBRARY_PATH values to give child tools (swiftc, the built app).
+fn toolchain_env() -> Vec<(&'static str, String)> {
+    let (bin_dirs, lib_dirs) = toolchain_dirs();
+    let join = |dirs: &[PathBuf], rest: Option<String>| {
+        let mut parts: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+        if let Some(rest) = rest.filter(|r| !r.is_empty()) {
+            parts.push(rest);
+        }
+        parts.join(":")
+    };
+    vec![
+        ("PATH", join(&bin_dirs, std::env::var("PATH").ok())),
+        ("LD_LIBRARY_PATH", join(&lib_dirs, std::env::var("LD_LIBRARY_PATH").ok())),
+    ]
+}
+
+/// Runs a tool and fails if it exits with an error.
+fn run_tool(program: &str, args: &[String], cwd: Option<&Path>) -> Result<(), Box<dyn Error>> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    for (key, value) in toolchain_env() {
+        cmd.env(key, value);
+    }
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
+    let status = cmd.status().map_err(|e| {
+        format!(
+            "cannot run {program}: {e}. Install Swift 6.3 or set BUTTERFLY_SWIFT_BIN to the directory that contains swiftc"
+        )
+    })?;
+    if !status.success() {
+        return Err(format!("{program} failed ({status})").into());
+    }
+    Ok(())
+}
+
+/// Prints each prerequisite with OK or MISSING and the fix for anything missing.
+/// Returns true only if every check passed.
+fn doctor() -> bool {
+    let mut all_ok = true;
+    let mut report = |name: &str, ok: bool, fix: &str| {
+        if ok {
+            println!("ok       {name}");
+        } else {
+            println!("MISSING  {name}: {fix}");
+            all_ok = false;
+        }
+    };
+
+    let (_, lib_dirs) = toolchain_dirs();
+    let env = toolchain_env();
+    let swiftc_version = Command::new("swiftc")
+        .arg("--version")
+        .envs(env.iter().map(|(k, v)| (*k, v.clone())))
+        .output();
+    let swift_ok = matches!(&swiftc_version, Ok(out) if out.status.success());
+    let swift_detail = match &swiftc_version {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    };
+    report(
+        &format!("swiftc {swift_detail}").trim_end().to_string(),
+        swift_ok,
+        "install Swift 6.3 or set BUTTERFLY_SWIFT_BIN to the folder that contains swiftc",
+    );
+    let ncurses_ok = !lib_dirs.is_empty()
+        || Path::new("/usr/lib/x86_64-linux-gnu/libncurses.so.6").exists();
+    report(
+        "libncurses (needed by swiftc)",
+        ncurses_ok,
+        "sudo apt install libncurses6",
+    );
+
+    for (package, fix) in [
+        ("sdl2", "sudo apt install libsdl2-dev"),
+        ("SDL2_ttf", "sudo apt install libsdl2-ttf-dev"),
+        ("webkit2gtk-4.1", "sudo apt install libwebkit2gtk-4.1-dev"),
+    ] {
+        let found = Command::new("pkg-config")
+            .args(["--exists", package])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        report(package, found, fix);
+    }
+
+    let font = "/usr/share/fonts/TTF/DejaVuSans.ttf";
+    report(font, Path::new(font).exists(), "sudo apt install fonts-dejavu-core");
+
+    all_ok
+}
+
+
+
+/// Link flags for SDL2 and SDL2_ttf, from pkg-config.
+fn sdl_link_flags() -> Result<Vec<String>, Box<dyn Error>> {
+    let out = Command::new("pkg-config")
+        .args(["--libs", "sdl2", "SDL2_ttf", "webkit2gtk-4.1"])
+        .output()
+        .map_err(|e| format!("cannot run pkg-config: {e}"))?;
+    if !out.status.success() {
+        return Err("SDL2, SDL2_ttf, or WebKitGTK 4.1 not found by pkg-config".into());
+    }
+    Ok(String::from_utf8(out.stdout)?
+        .split_whitespace()
+        .filter(|flag| *flag != "-pthread")
+        .map(String::from)
+        .collect())
+}
+
+/// Compiles the runtime, ButterflyKit, and an app folder into `build/<name>/<name>`.
+/// Returns the path of the executable.
+fn build_app(app_dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let root = repo_root()?;
+    let app_dir = app_dir
+        .canonicalize()
+        .map_err(|e| format!("cannot open {}: {e}", app_dir.display()))?;
+    let name = app_dir
+        .file_name()
+        .ok_or("app folder has no name")?
+        .to_string_lossy()
+        .into_owned();
+
+    let out = root.join("build").join(&name);
+    let modules = out.join("modules");
+    let header_dir = root.join("sdk/ButterflyKit/Sources/CButterfly/include");
+    let kit_src = root.join("sdk/ButterflyKit/Sources/ButterflyKit");
+    let runtime_lib = root.join("target/debug/libbutterfly_abi.a");
+    let sdl = sdl_link_flags()?;
+
+    println!("==> runtime (cargo build -p butterfly-abi)");
+    run_tool(
+        "cargo",
+        &strings(&["build", "-q", "-p", "butterfly-abi"]),
+        Some(&root),
+    )?;
+
+    // A clang module map, so `import CButterfly` resolves to the C header.
+    fs::create_dir_all(&modules)?;
+    let modulemap = modules.join("module.modulemap");
+    fs::write(
+        &modulemap,
+        format!(
+            "module CButterfly {{\n    header \"{}\"\n    export *\n}}\n",
+            header_dir.join("butterfly.h").display()
+        ),
+    )?;
+    let modulemap_arg = format!("-fmodule-map-file={}", modulemap.display());
+
+    println!("==> ButterflyKit");
+    let mut kit: Vec<String> = strings(&[
+        "-parse-as-library",
+        "-emit-module",
+        "-emit-library",
+        "-module-name",
+        "ButterflyKit",
+        "-I",
+    ]);
+    kit.push(modules.display().to_string());
+    kit.extend(strings(&["-Xcc"]));
+    kit.push(modulemap_arg.clone());
+    kit.extend(strings(&["-emit-module-path"]));
+    kit.push(
+        modules
+            .join("ButterflyKit.swiftmodule")
+            .display()
+            .to_string(),
+    );
+    kit.extend(
+        swift_sources(&kit_src)?
+            .iter()
+            .map(|p| p.display().to_string()),
+    );
+    kit.extend(strings(&["-o"]));
+    kit.push(out.join("libButterflyKit.so").display().to_string());
+    kit.push(runtime_lib.display().to_string());
+    kit.extend(sdl.clone());
+    kit.extend(strings(&["-ldl", "-lpthread", "-lm"]));
+    run_tool("swiftc", &kit, None)?;
+
+    for module in [
+        "UIKit",
+        "WebKit",
+        "CoreFoundation",
+        "CoreGraphics",
+        "CoreText",
+        "QuartzCore",
+        "ImageIO",
+        "AVFoundation",
+        "AudioToolbox",
+        "CoreMotion",
+        "CoreLocation",
+        "Metal",
+        "OpenGLES",
+    ] {
+        println!("==> {module} compatibility module");
+        let source_dir = root.join("sdk/ButterflyKit/Sources").join(module);
+        let sources = swift_sources(&source_dir)?;
+        if sources.is_empty() {
+            continue;
+        }
+        let mut shim = strings(&[
+            "-parse-as-library",
+            "-emit-module",
+            "-module-name",
+            module,
+            "-I",
+        ]);
+        shim.push(modules.display().to_string());
+        shim.extend(strings(&["-emit-module-path"]));
+        shim.push(
+            modules
+                .join(format!("{module}.swiftmodule"))
+                .display()
+                .to_string(),
+        );
+        shim.extend(sources.iter().map(|p| p.display().to_string()));
+        run_tool("swiftc", &shim, None)?;
+    }
+
+    println!("==> app: {name}");
+    let sources = swift_sources(&app_dir.join("src"))?;
+    if sources.is_empty() {
+        return Err(format!("no .swift sources in {}/src", app_dir.display()).into());
+    }
+    let exe = out.join(&name);
+    let mut app: Vec<String> = sources.iter().map(|p| p.display().to_string()).collect();
+    // Optimize the app so per-frame drawing code (such as the raycaster) runs at full speed.
+    app.extend(strings(&["-O"]));
+    app.extend(strings(&["-I"]));
+    app.push(modules.display().to_string());
+    app.extend(strings(&["-Xcc"]));
+    app.push(modulemap_arg);
+    app.extend(strings(&["-L"]));
+    app.push(out.display().to_string());
+    app.extend(strings(&[
+        "-lButterflyKit",
+        "-Xlinker",
+        "-rpath",
+        "-Xlinker",
+    ]));
+    app.push(out.display().to_string());
+    app.push(runtime_lib.display().to_string());
+    app.extend(sdl);
+    app.extend(strings(&["-ldl", "-lpthread", "-lm", "-o"]));
+    app.push(exe.display().to_string());
+    run_tool("swiftc", &app, None)?;
+
+    println!("==> built {}", exe.display());
+    Ok(exe)
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("doctor") {
+        process::exit(if doctor() { 0 } else { 1 });
+    }
+    let (Some(cmd), Some(dir)) = (args.first(), args.get(1)) else {
+        eprintln!("{USAGE}");
+        process::exit(2);
+    };
+    let dir = PathBuf::from(dir);
+    let build_only = args.iter().any(|a| a == "--build-only");
+
+    let manifest = load_manifest(&dir)?;
+    match cmd.as_str() {
+        "check" => {
+            println!(
+                "ok: {} {} ({})",
+                manifest.app.name, manifest.app.version, manifest.app.bundle_id
+            );
+        }
+        "preview" => {
+            let tree = demo_tree()?;
+            let mut backend = TextBackend::default();
+            backend.present(&tree)?;
+            print!("{}", backend.output);
+        }
+        "build" => {
+            build_app(&dir)?;
+        }
+        "run" => {
+            let exe = build_app(&dir)?;
+            if !build_only {
+                let status = Command::new(&exe)
+                    .status()
+                    .map_err(|e| format!("cannot launch {}: {e}", exe.display()))?;
+                if !status.success() {
+                    return Err(format!("{} exited with {status}", exe.display()).into());
+                }
+            }
+        }
+        other => {
+            eprintln!("unknown command: {other}\n{USAGE}");
+            process::exit(2);
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("butterfly: {e}");
+        process::exit(1);
+    }
+}

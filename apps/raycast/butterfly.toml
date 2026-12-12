@@ -1,0 +1,6 @@
+
+[app]
+name = "Raycast 3D"
+bundle_id = "dev.example.raycast"
+version = "0.1.0"
+entry = "src/main.swift"

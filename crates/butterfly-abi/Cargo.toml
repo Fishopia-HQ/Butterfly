@@ -1,0 +1,13 @@
+[package]
+name = "butterfly-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "C ABI over butterfly-core, used by Swift and C apps"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+butterfly-core = { path = "../butterfly-core" }
+butterfly-sdl = { path = "../butterfly-sdl" }

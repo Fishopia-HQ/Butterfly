@@ -1,0 +1,5 @@
+[app]
+name = "Tic-Tac-Toe"
+bundle_id = "dev.example.tictactoe"
+version = "0.1.0"
+entry = "src/main.swift"

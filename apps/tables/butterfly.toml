@@ -1,0 +1,6 @@
+
+[app]
+name = "Table Demo"
+bundle_id = "dev.example.tables"
+version = "0.1.0"
+entry = "src/main.swift"

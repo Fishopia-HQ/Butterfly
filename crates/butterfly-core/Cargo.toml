@@ -1,0 +1,8 @@
+[package]
+name = "butterfly-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Butterfly runtime: view tree, layout, and event dispatch"
+
+[dependencies]

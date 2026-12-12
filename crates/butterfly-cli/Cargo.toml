@@ -1,0 +1,15 @@
+[package]
+name = "butterfly-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "butterfly command: validate app manifests and run headless previews"
+
+[[bin]]
+name = "butterfly"
+path = "src/main.rs"
+
+[dependencies]
+butterfly-core = { path = "../butterfly-core" }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

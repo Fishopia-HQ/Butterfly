@@ -1,0 +1,5 @@
+[app]
+name = "WebKit Demo"
+bundle_id = "dev.example.webkit"
+version = "0.1.0"
+entry = "src/main.swift"
