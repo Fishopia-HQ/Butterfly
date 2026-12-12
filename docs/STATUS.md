@@ -85,5 +85,9 @@ Tests: `cargo test --workspace` (58 tests at the time of writing).
 
 ## Modules
 
-- `CoreMedia`, `CoreMIDI`, `CoreServices`, and `CoreVideo` are stub modules: they compile
-  and give safe default values. None of them plays media or talks to hardware yet.
+- **CoreMedia:** time values (`CMTime`) and `CMAudioPlayer`, which plays 16-bit PCM WAV
+  files through SDL's audio queue. Other audio formats are rejected with a reason.
+- **CoreVideo:** pixel buffers with real BGRA storage. They can be filled and read back.
+  No decoding or drawing from video sources yet.
+- **CoreMIDI:** stub. It reports zero devices, because this layer has no MIDI backend.
+- **CoreServices:** status codes only.

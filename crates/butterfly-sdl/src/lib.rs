@@ -472,3 +472,114 @@ const KEY_DOWN: u32 = sys::SDL_EventType::SDL_KEYDOWN as u32;
         out
     }
 }
+
+/// Decoded 16-bit PCM audio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WavAudio {
+    pub channels: u8,
+    pub sample_rate: u32,
+    pub samples: Vec<i16>,
+}
+
+/// Parses a 16-bit PCM RIFF/WAVE file. Other formats are rejected with a reason.
+pub fn parse_wav(bytes: &[u8]) -> Result<WavAudio, String> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("not a WAV file".into());
+    }
+    let mut format: Option<(u8, u32)> = None;
+    let mut data: Option<&[u8]> = None;
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]) as usize;
+        let start = pos + 8;
+        let end = start.saturating_add(size).min(bytes.len());
+        let body = &bytes[start..end];
+        if id == b"fmt " {
+            if body.len() < 16 {
+                return Err("WAV format chunk is too short".into());
+            }
+            let tag = u16::from_le_bytes([body[0], body[1]]);
+            let channels = u16::from_le_bytes([body[2], body[3]]);
+            let rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+            let bits = u16::from_le_bytes([body[14], body[15]]);
+            if tag != 1 || bits != 16 {
+                return Err("only 16-bit PCM WAV files can be played".into());
+            }
+            if channels == 0 || channels > 2 {
+                return Err("only mono and stereo WAV files can be played".into());
+            }
+            format = Some((channels as u8, rate));
+        } else if id == b"data" {
+            data = Some(body);
+        }
+        pos = start.saturating_add(size).saturating_add(size & 1);
+    }
+    let (channels, sample_rate) = format.ok_or("WAV file has no format chunk")?;
+    let data = data.ok_or("WAV file has no data chunk")?;
+    let samples = data
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    Ok(WavAudio {
+        channels,
+        sample_rate,
+        samples,
+    })
+}
+
+/// Plays a WAV file through the default audio device and returns when it has finished.
+pub fn play_wav(path: &str) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let wav = parse_wav(&bytes)?;
+    let sdl = sdl2::init()?;
+    let audio = sdl.audio()?;
+    let desired = sdl2::audio::AudioSpecDesired {
+        freq: Some(wav.sample_rate as i32),
+        channels: Some(wav.channels),
+        samples: None,
+    };
+    let queue: sdl2::audio::AudioQueue<i16> = audio.open_queue(None, &desired)?;
+    queue.queue_audio(&wav.samples)?;
+    queue.resume();
+    while queue.size() > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod audio_tests {
+    use super::*;
+
+    fn wav(channels: u16, rate: u32, bits: u16, samples: &[i16]) -> Vec<u8> {
+        let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((36 + data.len()) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 2 * channels as u32).to_le_bytes());
+        out.extend_from_slice(&(2 * channels).to_le_bytes());
+        out.extend_from_slice(&bits.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&data);
+        out
+    }
+
+    #[test]
+    fn parses_16_bit_mono_pcm() {
+        let parsed = parse_wav(&wav(1, 22050, 16, &[0, 1000, -1000])).unwrap();
+        assert_eq!(parsed, WavAudio { channels: 1, sample_rate: 22050, samples: vec![0, 1000, -1000] });
+    }
+
+    #[test]
+    fn rejects_other_sample_sizes_and_non_wav_input() {
+        assert!(parse_wav(&wav(1, 8000, 8, &[0])).unwrap_err().contains("16-bit"));
+        assert!(parse_wav(b"not audio at all").unwrap_err().contains("not a WAV"));
+    }
+}

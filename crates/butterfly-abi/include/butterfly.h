@@ -64,6 +64,9 @@ int32_t  bf_table_append_row(uint32_t view, const char *title, const char *detai
 /* Writes a text dump of the tree into buf. Returns bytes needed (excluding NUL). */
 size_t   bf_dump(char *buf, size_t len);
 
+/* Plays a 16-bit PCM WAV file and waits until it finishes. Returns 0, or -1 on failure. */
+int32_t  bf_audio_play_wav(const char *path);
+
 /* Callback invoked on the UI thread when a button is tapped. */
 typedef void (*bf_tap_callback)(uint32_t view, void *ctx);
 

@@ -72,6 +72,7 @@ let package = Package(
         .target(name: "OpenGLES", dependencies: ["ButterflyKit"], path: "Sources/OpenGLES"),
         .target(
             name: "CoreMedia",
+            dependencies: ["ButterflyKit"],
             path: "Sources/CoreMedia"
         ),
         .target(

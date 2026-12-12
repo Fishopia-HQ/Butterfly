@@ -486,3 +486,17 @@ mod tests {
         );
     }
 }
+
+/// Plays a 16-bit PCM WAV file through the default audio device and returns when it has
+/// finished. Returns 0 on success, -1 if the file cannot be read or played.
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated string or null.
+#[no_mangle]
+pub unsafe extern "C" fn bf_audio_play_wav(path: *const c_char) -> i32 {
+    let Some(path) = cstr(path) else { return -1 };
+    match butterfly_sdl::play_wav(path) {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
+}

@@ -940,6 +940,12 @@ public enum Butterfly {
         }, nil)
     }
 
+    /// Plays a 16-bit PCM WAV file and returns when it has finished.
+    /// Returns false if the file cannot be read or played.
+    public static func playWAV(at path: String) -> Bool {
+        bf_audio_play_wav(path) == 0
+    }
+
     /// Returns the current view tree as text.
 
     public static func dump() -> String {
