@@ -4,7 +4,7 @@ A Linux-first compatibility layer for **source-based** iOS-style apps. You write
 obtain an app as a folder of Swift or C sources with a `butterfly.toml` manifest,
 and Butterfly builds it against a UIKit-style API implemented in Rust.
 
-Butterfly does not run App Store (`.ipa`, FairPlay-encrypted) binaries.
+Butterfly does not run App Store Apps , it does run .ipa sooner
 
 ## Layout
 
