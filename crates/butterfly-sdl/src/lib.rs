@@ -117,6 +117,31 @@ impl SdlBackend {
         Ok(())
     }
 
+    /// Splits text into lines that fit `width`, breaking at spaces. A single word wider
+    /// than the width gets its own line.
+    fn wrap_text(&self, text: &str, width: u32) -> Result<Vec<String>, Box<dyn Error>> {
+        let mut lines = Vec::new();
+        let mut current = String::new();
+        for word in text.split_whitespace() {
+            let candidate = if current.is_empty() {
+                word.to_string()
+            } else {
+                format!("{current} {word}")
+            };
+            let (fits, _) = self.text_size(&candidate)?;
+            if fits <= width || current.is_empty() {
+                current = candidate;
+            } else {
+                lines.push(std::mem::take(&mut current));
+                current = word.to_string();
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+        Ok(lines)
+    }
+
     fn text_size(&self, text: &str) -> Result<(u32, u32), Box<dyn Error>> {
         Ok(self.font.size_of(text)?)
     }
@@ -312,9 +337,11 @@ impl SdlBackend {
                 ViewKind::Container => {}
                 ViewKind::Stack { .. } => {}
                 ViewKind::Label { text } => {
-                    let (_, th) = self.text_size(&text)?;
-                    let ty = y + (h as i32 - th as i32) / 2;
-                    self.draw_text(&text, x, ty, LABEL_TEXT)?;
+                    let line_height = self.font.height();
+                    for (row, line) in self.wrap_text(&text, w)?.iter().enumerate() {
+                        let ty = y + row as i32 * line_height;
+                        self.draw_text(line, x, ty, LABEL_TEXT)?;
+                    }
                 }
                 ViewKind::Button { title } => {
                     self.canvas.set_draw_color(BUTTON_FILL);

@@ -348,6 +348,10 @@ fn build_app(app_dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
     for module in [
         "UIKit",
         "AppKit",
+        "CoreMedia",
+        "CoreMIDI",
+        "CoreServices",
+        "CoreVideo",
         "WebKit",
         "CoreFoundation",
         "CoreGraphics",
@@ -433,10 +437,23 @@ fn run() -> Result<(), Box<dyn Error>> {
     if args.first().map(String::as_str) == Some("ipa") {
         let show_imports = args.iter().any(|a| a == "--imports");
         let show = args.iter().any(|a| a == "--show");
+        // Each `--tap <title>` names a button to press, in order.
+        let tap_titles: Vec<String> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--tap")
+            .map(|pair| pair[1].clone())
+            .collect();
         let positional: Vec<&String> = args
             .iter()
+            .enumerate()
             .skip(1)
-            .filter(|a| a.as_str() != "--imports" && a.as_str() != "--show")
+            .filter(|(i, a)| {
+                a.as_str() != "--imports"
+                    && a.as_str() != "--show"
+                    && a.as_str() != "--tap"
+                    && !(*i >= 1 && args[*i - 1] == "--tap")
+            })
+            .map(|(_, a)| a)
             .collect();
         match positional.as_slice() {
             [cmd, file] if cmd.as_str() == "inspect" => {
@@ -446,7 +463,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 return load_ipa(&PathBuf::from(file));
             }
             [cmd, file] if cmd.as_str() == "run" => {
-                return run_ipa(&PathBuf::from(file), show);
+                return run_ipa(&PathBuf::from(file), show, &tap_titles);
             }
             _ => {
                 eprintln!("usage: butterfly ipa inspect <file.ipa> [--imports] | load <file.ipa> | run <file.ipa>");
@@ -681,12 +698,13 @@ fn load_ipa(path: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 /// Maps the app and runs it on the emulator. Imports without host code stop the run.
-fn run_ipa(path: &Path, show: bool) -> Result<(), Box<dyn Error>> {
+/// With `show`, the app stays open in a window and taps are sent back to it.
+fn run_ipa(path: &Path, show: bool, tap_titles: &[String]) -> Result<(), Box<dyn Error>> {
     let metadata = ipa::inspect_file(path)?;
     let options = butterfly_macho::loader::LoadOptions::default();
     let image = butterfly_macho::loader::map_arm64(&metadata.executable_bytes, &options)
         .map_err(|e| format!("cannot load image: {e}"))?;
-    let report = butterfly_emu::run(
+    let (mut session, report) = butterfly_emu::start(
         &image,
         &image.stubs,
         butterfly_emu::host::default_host(),
@@ -697,35 +715,15 @@ fn run_ipa(path: &Path, show: bool) -> Result<(), Box<dyn Error>> {
     println!("Executable: {}", metadata.executable_path);
     match &report.stop {
         butterfly_emu::Stop::Returned => println!("Stopped: the entry point returned"),
-        butterfly_emu::Stop::UnimplementedImport {
-            symbol,
-            stub,
-            caller,
-        } => println!(
+        butterfly_emu::Stop::UnimplementedImport { symbol, stub, caller } => println!(
             "Stopped: called unimplemented import {symbol} (stub 0x{stub:x}) from 0x{caller:x}"
         ),
         butterfly_emu::Stop::Fault { pc, message } => {
             println!("Stopped: fault at 0x{pc:x}: {message}")
         }
     }
-    println!(
-        "Host calls: {}",
-        if report.host_calls.is_empty() {
-            "none".into()
-        } else {
-            report.host_calls.join(", ")
-        }
-    );
+    println!("Host calls: {}", if report.host_calls.is_empty() { "none".into() } else { report.host_calls.join(", ") });
     println!("Final PC: 0x{:x}", report.final_pc);
-    if show {
-        match &report.screen {
-            Some(screen) => {
-                print_screen(screen, 0);
-                show_screen(screen)?
-            }
-            None => println!("The app built no window to show."),
-        }
-    }
     if !report.messages.is_empty() {
         println!("Messages sent: {}", report.messages.len());
         let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
@@ -736,7 +734,37 @@ fn run_ipa(path: &Path, show: bool) -> Result<(), Box<dyn Error>> {
             println!("  {count:>4}x {message}");
         }
     }
+    if !tap_titles.is_empty() {
+        for title in tap_titles {
+            let screen = session.screen().ok_or("the app built no window")?;
+            let address = find_button(&screen, title)
+                .ok_or_else(|| format!("no button titled {title:?} on the screen"))?;
+            println!("Tapping {title:?}");
+            let report = session.tap(address)?;
+            report_tap(&report);
+        }
+        if let Some(next) = session.screen() {
+            println!("Screen after the taps:");
+            print_screen(&next, 0);
+        }
+    } else if show {
+        match session.screen() {
+            Some(screen) => {
+                print_screen(&screen, 0);
+                show_screen(&mut session, screen)?;
+            }
+            None => println!("The app built no window to show."),
+        }
+    }
     Ok(())
+}
+
+/// The emulated address of the first button with this title, searching depth-first.
+fn find_button(node: &butterfly_emu::ScreenNode, title: &str) -> Option<u64> {
+    if node.class == "UIButton" && node.text.as_deref() == Some(title) {
+        return Some(node.address);
+    }
+    node.children.iter().find_map(|child| find_button(child, title))
 }
 
 /// Prints the app's screen as an indented tree.
@@ -751,30 +779,69 @@ fn print_screen(node: &butterfly_emu::ScreenNode, depth: usize) {
     }
 }
 
-/// Converts the app's screen into a core view tree and shows it in a window until closed.
-fn show_screen(screen: &butterfly_emu::ScreenNode) -> Result<(), Box<dyn Error>> {
-    use butterfly_core::{Backend, Event, Rect, ViewId, ViewKind, ViewTree};
+/// Builds the core view tree for the app's screen. Also returns the emulated address
+/// of each node, so a click on a node can be sent to the app.
+fn build_tree(
+    screen: &butterfly_emu::ScreenNode,
+) -> Result<(butterfly_core::ViewTree, std::collections::HashMap<butterfly_core::ViewId, u64>), Box<dyn Error>> {
+    use butterfly_core::{ViewId, ViewKind, ViewTree};
 
-    fn build(tree: &mut ViewTree, node: &butterfly_emu::ScreenNode) -> Result<ViewId, Box<dyn Error>> {
+    fn add(
+        tree: &mut ViewTree,
+        addresses: &mut std::collections::HashMap<ViewId, u64>,
+        node: &butterfly_emu::ScreenNode,
+    ) -> Result<ViewId, Box<dyn Error>> {
         let text = node.text.clone().unwrap_or_default();
         let kind = match node.class.as_str() {
             "UILabel" => ViewKind::Label { text },
             "UIButton" => ViewKind::Button { title: text },
+            // Controls the window cannot draw yet appear as text placeholders.
+            "UITextField" if text.is_empty() => ViewKind::Label { text: "[text field]".into() },
+            "UITextField" => ViewKind::Label { text: format!("[{text}]") },
+            "UIImageView" => ViewKind::Label { text: "[image]".into() },
             _ => ViewKind::Container,
         };
         let id = tree.create(kind);
+        addresses.insert(id, node.address);
         for child in &node.children {
-            let child = build(tree, child)?;
+            let child = add(tree, addresses, child)?;
             tree.add_subview(id, child)?;
         }
         Ok(id)
     }
 
+    let mut tree = ViewTree::new();
+    let mut addresses = std::collections::HashMap::new();
+    let root = add(&mut tree, &mut addresses, screen)?;
+    tree.set_root(root)?;
+    Ok((tree, addresses))
+}
+
+/// Prints what a tap did, so failures are visible in the terminal.
+fn report_tap(report: &butterfly_emu::RunReport) {
+    match &report.stop {
+        butterfly_emu::Stop::Returned => {}
+        butterfly_emu::Stop::UnimplementedImport { symbol, .. } => {
+            println!("Tap stopped at unimplemented import {symbol}")
+        }
+        butterfly_emu::Stop::Fault { message, .. } => println!("Tap stopped: {message}"),
+    }
+    if !report.messages.is_empty() {
+        let shown: Vec<&str> = report.messages.iter().take(8).map(String::as_str).collect();
+        println!("Tap sent {} messages: {}", report.messages.len(), shown.join(", "));
+    }
+}
+
+/// Shows the app's screen in a window. Each tap runs the app's action, then the window
+/// is rebuilt from the screen the app leaves behind.
+fn show_screen(
+    session: &mut butterfly_emu::Session,
+    mut screen: butterfly_emu::ScreenNode,
+) -> Result<(), Box<dyn Error>> {
+    use butterfly_core::{Backend, Event, Rect};
+
     const WIDTH: u32 = 390;
     const HEIGHT: u32 = 844;
-    let mut tree = ViewTree::new();
-    let root = build(&mut tree, screen)?;
-    tree.set_root(root)?;
     let bounds = Rect { x: 0.0, y: 0.0, width: WIDTH as f32, height: HEIGHT as f32 };
     let mut backend = butterfly_sdl::SdlBackend::new(
         "Butterfly",
@@ -784,14 +851,29 @@ fn show_screen(screen: &butterfly_emu::ScreenNode) -> Result<(), Box<dyn Error>>
         18,
     )?;
     loop {
-        tree.layout(bounds)?;
-        backend.present(&tree)?;
-        for event in backend.poll_events(&mut tree) {
-            match event {
-                Event::Quit => return Ok(()),
-                Event::Tap(id) => println!("Tapped view {}", id.0),
-                Event::Select { view, row } => println!("Selected row {row} in view {}", view.0),
-                _ => {}
+        let (mut tree, addresses) = build_tree(&screen)?;
+        loop {
+            tree.layout(bounds)?;
+            backend.present(&tree)?;
+            let mut tapped = None;
+            for event in backend.poll_events(&mut tree) {
+                match event {
+                    Event::Quit => return Ok(()),
+                    Event::Tap(id) => {
+                        if let Some(address) = addresses.get(&id) {
+                            tapped = Some(*address);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(address) = tapped {
+                let report = session.tap(address)?;
+                report_tap(&report);
+                if let Some(next) = session.screen() {
+                    screen = next;
+                }
+                break;
             }
         }
     }

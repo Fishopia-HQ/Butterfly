@@ -9,6 +9,10 @@ let package = Package(
         .library(name: "ButterflyKit", targets: ["ButterflyKit"]),
         .library(name: "UIKit", targets: ["UIKit"]),
         .library(name: "AppKit", targets: ["AppKit"]),
+        .library(name: "CoreMedia", targets: ["CoreMedia"]),
+        .library(name: "CoreMIDI", targets: ["CoreMIDI"]),
+        .library(name: "CoreServices", targets: ["CoreServices"]),
+        .library(name: "CoreVideo", targets: ["CoreVideo"]),
         .library(name: "WebKit", targets: ["WebKit"]),
         .library(name: "CoreGraphics", targets: ["CoreGraphics"]),
         .library(name: "CoreFoundation", targets: ["CoreFoundation"]),
@@ -66,5 +70,21 @@ let package = Package(
         .target(name: "CoreLocation", dependencies: ["ButterflyKit"], path: "Sources/CoreLocation"),
         .target(name: "Metal", dependencies: ["ButterflyKit"], path: "Sources/Metal"),
         .target(name: "OpenGLES", dependencies: ["ButterflyKit"], path: "Sources/OpenGLES"),
+        .target(
+            name: "CoreMedia",
+            path: "Sources/CoreMedia"
+        ),
+        .target(
+            name: "CoreMIDI",
+            path: "Sources/CoreMIDI"
+        ),
+        .target(
+            name: "CoreServices",
+            path: "Sources/CoreServices"
+        ),
+        .target(
+            name: "CoreVideo",
+            path: "Sources/CoreVideo"
+        ),
     ]
 )

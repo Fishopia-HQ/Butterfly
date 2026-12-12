@@ -239,10 +239,36 @@ fn compatible_attributes(first: LayoutAttribute, second: LayoutAttribute) -> boo
     }
 }
 
-fn default_height(kind: &ViewKind) -> f32 {
+/// Approximate width of one character in the window's 18-point text, in points.
+const LABEL_CHAR_WIDTH: f32 = 10.0;
+/// Height of one line of label text, in points.
+const LABEL_LINE_HEIGHT: f32 = 24.0;
+
+/// Estimates how many lines a label needs at `width`. The renderer wraps with real font
+/// metrics; this estimate keeps the layout from overlapping the lines below.
+pub fn estimate_label_lines(text: &str, width: f32) -> usize {
+    let chars_per_line = (width / LABEL_CHAR_WIDTH).floor().max(1.0) as usize;
+    let mut lines = 0usize;
+    let mut current = 0usize;
+    for word in text.split_whitespace() {
+        let len = word.chars().count();
+        if current == 0 {
+            current = len;
+            lines = lines.max(1);
+        } else if current + 1 + len <= chars_per_line {
+            current += 1 + len;
+        } else {
+            lines += 1;
+            current = len;
+        }
+    }
+    lines.max(1)
+}
+
+fn default_height(kind: &ViewKind, width: f32) -> f32 {
     match kind {
         ViewKind::Container => 0.0,
-        ViewKind::Label { .. } => 24.0,
+        ViewKind::Label { text } => estimate_label_lines(text, width) as f32 * LABEL_LINE_HEIGHT,
         ViewKind::Button { .. } => 44.0,
         // Tables are sized by `layout` to fill the space left in their parent.
         ViewKind::Table { .. } => 0.0,
@@ -871,7 +897,7 @@ impl ViewTree {
                 }
                 max_height
             }
-            kind => default_height(kind),
+            kind => default_height(kind, view.frame.width),
         };
         Ok(height)
     }
@@ -1487,6 +1513,15 @@ mod tests {
             tree.set_canvas_pixels(label, 1, 1, vec![0; 4]),
             Err(TreeError::WrongKind(label))
         );
+    }
+
+    #[test]
+    fn label_height_grows_with_wrapped_lines() {
+        // 390 points fits 39 characters at the estimated width.
+        assert_eq!(estimate_label_lines("short", 390.0), 1);
+        let long = "What is the best way to test your application against over one hundred devices?";
+        assert!(estimate_label_lines(long, 390.0) >= 2);
+        assert_eq!(estimate_label_lines("", 390.0), 1);
     }
 
     #[test]

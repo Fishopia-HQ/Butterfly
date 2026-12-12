@@ -143,6 +143,8 @@ pub struct RunReport {
 /// One view in the app's screen: its UIKit class, its text if it has any, and its children.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenNode {
+    /// The emulated object's address, used to send taps back to the app.
+    pub address: u64,
     pub class: String,
     pub text: Option<String>,
     pub children: Vec<ScreenNode>,
@@ -186,6 +188,8 @@ pub struct Machine {
     singletons: HashMap<u64, u64>,
     window_roots: HashMap<u64, u64>,
     view_texts: HashMap<u64, String>,
+    button_actions: HashMap<u64, (u64, u64)>,
+    presented: Vec<u64>,
     controller_views: HashMap<u64, u64>,
     view_children: HashMap<u64, Vec<u64>>,
     arrays: HashMap<u64, Vec<u64>>,
@@ -211,6 +215,8 @@ impl Machine {
             singletons: HashMap::new(),
             window_roots: HashMap::new(),
             view_texts: HashMap::new(),
+            button_actions: HashMap::new(),
+            presented: Vec::new(),
             controller_views: HashMap::new(),
             view_children: HashMap::new(),
             arrays: HashMap::new(),
@@ -642,6 +648,35 @@ impl Machine {
                 return Ok(view);
             }
         }
+        // A presented controller replaces the screen until it is dismissed.
+        if !receiver_is_class && selector == "presentModalViewController:animated:" {
+            let controller = self.arg(2)?;
+            self.presented.push(controller);
+            // Build the controller's view now, as UIKit does when a controller is shown.
+            let view_selector = self.data_next;
+            self.write_mem(view_selector, b"view\0")?;
+            self.data_next += 16;
+            let _ = self.dispatch_objc_message(controller, view_selector, None)?;
+            // viewDidLoad is optional; when the app defines it, it runs on return from here.
+            let did_load_selector = self.data_next;
+            self.write_mem(did_load_selector, b"viewDidLoad\0")?;
+            self.data_next += 16;
+            let _ = self.dispatch_objc_message(controller, did_load_selector, None);
+            return Ok(0);
+        }
+        if !receiver_is_class
+            && matches!(
+                selector.as_str(),
+                "dismissModalViewControllerAnimated:" | "dismissViewControllerAnimated:completion:"
+            )
+        {
+            self.presented.pop();
+            return Ok(0);
+        }
+        // Text fields are not editable yet, so their text reads as nil (no string).
+        if !receiver_is_class && selector == "text" && class_name == "UITextField" {
+            return Ok(0);
+        }
         // CGColorRef is only handed to layer setters, which are no-ops, so the color object stands in.
         if !receiver_is_class && selector == "CGColor" {
             return Ok(receiver);
@@ -674,6 +709,11 @@ impl Machine {
             let object = self.allocate_instance(receiver)?;
             self.singletons.insert(receiver, object);
             return Ok(object);
+        }
+        if !receiver_is_class && selector == "addTarget:action:forControlEvents:" {
+            let target = self.arg(2)?;
+            let action = self.arg(3)?;
+            self.button_actions.insert(receiver, (target, action));
         }
         if matches!(
             selector.as_str(),
@@ -798,6 +838,17 @@ impl Machine {
 
     /// The view tree the app built, starting at the first window's root controller view.
     pub fn screen(&self) -> Option<ScreenNode> {
+        if let Some(presented) = self.presented.last() {
+            return Some(match self.controller_views.get(presented) {
+                Some(view) => self.screen_node(*view, 0),
+                None => ScreenNode {
+                    address: *presented,
+                    class: "UIViewController".into(),
+                    text: None,
+                    children: Vec::new(),
+                },
+            });
+        }
         let controller = *self.window_roots.values().next()?;
         let view = *self.controller_views.get(&controller)?;
         Some(self.screen_node(view, 0))
@@ -819,6 +870,7 @@ impl Machine {
             Vec::new()
         };
         ScreenNode {
+            address: view,
             class,
             text: self.view_texts.get(&view).cloned(),
             children,
@@ -915,12 +967,12 @@ extern "C" fn on_stub_instruction(
 }
 
 /// Maps `image`, routes its import stubs through `host` or stops, and runs from the entry point.
-pub fn run(
+pub fn start(
     image: &LoadedImage,
     stubs: &[ImportStub],
     host: HashMap<&'static str, HostFn>,
     limits: Limits,
-) -> Result<RunReport, EmuError> {
+) -> Result<(Session, RunReport), EmuError> {
     let entry = image
         .entry_address
         .ok_or_else(|| EmuError::Image("the image has no entry point".into()))?;
@@ -985,32 +1037,8 @@ pub fn run(
             limits.max_instructions,
         )
     };
-    let final_pc = machine.reg(sys::REG_PC).unwrap_or(0);
-
-    let stop = match machine.stop.take() {
-        Some(stop) => stop,
-        None if err == sys::UC_ERR_OK && final_pc == EXIT_ADDRESS => Stop::Returned,
-        None => {
-            let message = check("uc_emu_start", err)
-                .err()
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "stopped early".into());
-            Stop::Fault {
-                pc: final_pc,
-                message,
-            }
-        }
-    };
-
-    let return_value = machine.reg(sys::REG_X0).unwrap_or(0);
-    Ok(RunReport {
-        stop,
-        host_calls: std::mem::take(&mut machine.host_calls),
-        final_pc,
-        return_value,
-        messages: std::mem::take(&mut machine.messages),
-        screen: machine.screen(),
-    })
+    let report = report_after(&mut machine, err);
+    Ok((Session { machine, limits }, report))
 }
 
 /// Imports that name data rather than code: Objective-C class and metaclass objects,
@@ -1142,5 +1170,100 @@ mod tests {
         let report = run(&image, &[], HashMap::new(), Limits::default()).unwrap();
         assert_eq!(report.stop, Stop::Returned);
         assert_eq!(report.return_value, DATA_BASE);
+    }
+}
+
+/// Runs the image from its entry point and returns the report, discarding the session.
+pub fn run(
+    image: &LoadedImage,
+    stubs: &[ImportStub],
+    host: HashMap<&'static str, HostFn>,
+    limits: Limits,
+) -> Result<RunReport, EmuError> {
+    start(image, stubs, host, limits).map(|(_, report)| report)
+}
+
+/// Builds the report for the end of a run or an action.
+fn report_after(machine: &mut Machine, err: sys::uc_err) -> RunReport {
+    let final_pc = machine.reg(sys::REG_PC).unwrap_or(0);
+    let stop = match machine.stop.take() {
+        Some(stop) => stop,
+        None if err == sys::UC_ERR_OK && final_pc == EXIT_ADDRESS => Stop::Returned,
+        None => {
+            let message = check("uc_emu_start", err)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "stopped early".into());
+            Stop::Fault {
+                pc: final_pc,
+                message,
+            }
+        }
+    };
+    RunReport {
+        stop,
+        host_calls: std::mem::take(&mut machine.host_calls),
+        final_pc,
+        return_value: machine.reg(sys::REG_X0).unwrap_or(0),
+        messages: std::mem::take(&mut machine.messages),
+        screen: machine.screen(),
+    }
+}
+
+/// A launched app that stays alive, so the window can send it taps.
+pub struct Session {
+    machine: Box<Machine>,
+    limits: Limits,
+}
+
+impl Session {
+    /// The app's current screen.
+    pub fn screen(&self) -> Option<ScreenNode> {
+        self.machine.screen()
+    }
+
+    /// Performs the action the app wired to a control with addTarget:action:, as a tap would.
+    /// A control with no action does nothing. Returns what the action sent.
+    pub fn tap(&mut self, control: u64) -> Result<RunReport, EmuError> {
+        let machine = &mut self.machine;
+        let Some((target, selector)) = machine.button_actions.get(&control).copied() else {
+            return Ok(RunReport {
+                stop: Stop::Returned,
+                host_calls: Vec::new(),
+                final_pc: 0,
+                return_value: 0,
+                messages: Vec::new(),
+                screen: machine.screen(),
+            });
+        };
+        let name = machine.read_cstring(selector)?;
+        let (class, class_method) = if machine.runtime.class_name(target).is_some() {
+            (target, true)
+        } else {
+            let class = machine.runtime.instance_class(target).ok_or_else(|| {
+                EmuError::Unsupported("the control's target is not an object the app created".into())
+            })?;
+            (class, false)
+        };
+        let implementation = machine
+            .runtime
+            .method(class, &name, class_method)
+            .ok_or_else(|| EmuError::Unsupported(format!("the app does not implement {name}")))?;
+
+        machine.stop = None;
+        machine.set_reg(sys::REG_X0, target)?;
+        machine.set_reg(sys::REG_X0 + 1, selector)?;
+        machine.set_reg(sys::REG_X30, EXIT_ADDRESS)?;
+        // SAFETY: the engine, its memory, and its hooks are the ones the launch set up.
+        let err = unsafe {
+            sys::uc_emu_start(
+                machine.uc,
+                implementation,
+                EXIT_ADDRESS,
+                self.limits.timeout_us,
+                self.limits.max_instructions,
+            )
+        };
+        Ok(report_after(machine, err))
     }
 }
