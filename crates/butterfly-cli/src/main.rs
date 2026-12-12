@@ -432,8 +432,11 @@ fn run() -> Result<(), Box<dyn Error>> {
             [cmd, file] if cmd.as_str() == "load" => {
                 return load_ipa(&PathBuf::from(file));
             }
+            [cmd, file] if cmd.as_str() == "run" => {
+                return run_ipa(&PathBuf::from(file));
+            }
             _ => {
-                eprintln!("usage: butterfly ipa inspect <file.ipa> [--imports] | butterfly ipa load <file.ipa>");
+                eprintln!("usage: butterfly ipa inspect <file.ipa> [--imports] | load <file.ipa> | run <file.ipa>");
                 process::exit(2);
             }
         }
@@ -661,6 +664,35 @@ fn load_ipa(path: &Path) -> Result<(), Box<dyn Error>> {
         image.unresolved_symbols.join(", ")
     );
     println!("Static load only; nothing was executed.");
+    Ok(())
+}
+
+/// Maps the app and runs it on the emulator. Imports without host code stop the run.
+fn run_ipa(path: &Path) -> Result<(), Box<dyn Error>> {
+    let metadata = ipa::inspect_file(path)?;
+    let options = butterfly_macho::loader::LoadOptions::default();
+    let image = butterfly_macho::loader::map_arm64(&metadata.executable_bytes, &options)
+        .map_err(|e| format!("cannot load image: {e}"))?;
+    let report = butterfly_emu::run(
+        &image,
+        &image.stubs,
+        butterfly_emu::host::default_host(),
+        butterfly_emu::Limits::default(),
+    )
+    .map_err(|e| format!("{e}"))?;
+
+    println!("Executable: {}", metadata.executable_path);
+    match &report.stop {
+        butterfly_emu::Stop::Returned => println!("Stopped: the entry point returned"),
+        butterfly_emu::Stop::UnimplementedImport { symbol, stub, caller } => println!(
+            "Stopped: called unimplemented import {symbol} (stub 0x{stub:x}) from 0x{caller:x}"
+        ),
+        butterfly_emu::Stop::Fault { pc, message } => {
+            println!("Stopped: fault at 0x{pc:x}: {message}")
+        }
+    }
+    println!("Host calls: {}", if report.host_calls.is_empty() { "none".into() } else { report.host_calls.join(", ") });
+    println!("Final PC: 0x{:x}", report.final_pc);
     Ok(())
 }
 

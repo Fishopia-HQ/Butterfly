@@ -1,0 +1,9 @@
+[package]
+name = "butterfly-emu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Runs a mapped arm64 image on the Unicorn CPU emulator, routing imports to host code"
+
+[dependencies]
+butterfly-macho = { path = "../butterfly-macho" }

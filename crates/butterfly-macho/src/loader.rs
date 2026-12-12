@@ -211,7 +211,7 @@ pub fn map_arm64(bytes: &[u8], options: &LoadOptions) -> Result<LoadedImage, Loa
     }
 
     if let Some(info) = &slice.dyld_info {
-        if info.chained_fixups.is_some_and(|(_, size)| size != 0) {
+        if info.chained_fixups.is_some() {
             return Err(LoadError::Unsupported("LC_DYLD_CHAINED_FIXUPS"));
         }
         image.rebases_applied = apply_rebases(slice, slice_bytes, info, slide, &mut image.memory)?;
@@ -658,7 +658,9 @@ fn apply_binds(
                             &mut unresolved,
                             &mut stub_addresses,
                         )?;
-                        state.segment_offset = checked_add(state.segment_offset, POINTER_SIZE)?.wrapping_add(skip);
+                        state.segment_offset = checked_add(state.segment_offset, POINTER_SIZE)?
+                            .checked_add(skip)
+                            .ok_or(LoadError::InvalidImage("bind offset overflow"))?;
                         count = checked_increment(count)?;
                         if count > MAX_FIXUPS {
                             return Err(LoadError::InvalidImage(
@@ -918,9 +920,7 @@ mod tests {
     }
 
     fn load_command(command: u32, mut payload: Vec<u8>) -> Vec<u8> {
-        while (payload.len() + 8) % 8 != 0 {
-            payload.push(0);
-        }
+        payload.resize(payload.len().next_multiple_of(8), 0);
         let mut bytes = Vec::with_capacity(payload.len() + 8);
         bytes.extend(command.to_le_bytes());
         bytes.extend(((payload.len() + 8) as u32).to_le_bytes());
@@ -984,6 +984,31 @@ mod tests {
         file
     }
 
+    fn fat_slices(slices: &[Vec<u8>]) -> Vec<u8> {
+        let table_end = 8 + slices.len() * 20;
+        let mut offsets = Vec::with_capacity(slices.len());
+        let mut file_size = table_end;
+        for slice in slices {
+            file_size = (file_size + 7) & !7;
+            offsets.push(file_size);
+            file_size += slice.len();
+        }
+        let mut file = vec![0; file_size];
+        file[..4].copy_from_slice(&0xcafe_babeu32.to_be_bytes());
+        file[4..8].copy_from_slice(&(slices.len() as u32).to_be_bytes());
+        for (index, (slice, offset)) in slices.iter().zip(offsets).enumerate() {
+            let entry = 8 + index * 20;
+            let cpu_type = u32::from_le_bytes(slice[4..8].try_into().unwrap());
+            file[entry..entry + 4].copy_from_slice(&cpu_type.to_be_bytes());
+            file[entry + 4..entry + 8].copy_from_slice(&0u32.to_be_bytes());
+            file[entry + 8..entry + 12].copy_from_slice(&(offset as u32).to_be_bytes());
+            file[entry + 12..entry + 16].copy_from_slice(&(slice.len() as u32).to_be_bytes());
+            file[entry + 16..entry + 20].copy_from_slice(&3u32.to_be_bytes());
+            file[offset..offset + slice.len()].copy_from_slice(slice);
+        }
+        file
+    }
+
     fn rebase_stream() -> Vec<u8> {
         let mut stream = vec![0x11, 0x20];
         stream.extend(uleb(0x1000));
@@ -997,6 +1022,18 @@ mod tests {
         stream.extend([0x51, 0x70]);
         stream.extend(uleb(0x1008));
         stream.extend([0x90, 0]);
+        stream
+    }
+
+    fn overflowing_bind_stream() -> Vec<u8> {
+        let mut stream = vec![0x11, 0x40];
+        stream.extend(b"_UIApplicationMain\0");
+        stream.extend([0x70]);
+        stream.extend(uleb(0x1000));
+        stream.push(0xc0);
+        stream.extend(uleb(2));
+        stream.extend(uleb(u64::MAX));
+        stream.push(0);
         stream
     }
 
@@ -1048,6 +1085,20 @@ mod tests {
     }
 
     #[test]
+    fn selects_arm64_slice_from_a_fat_binary() {
+        let arm64 = sample_image(&rebase_stream(), &[]);
+        let mut x86_64 = arm64.clone();
+        put_u32(&mut x86_64, 4, 0x0100_0007);
+        let file = fat_slices(&[x86_64, arm64]);
+        let image = map_arm64(&file, &LoadOptions::default()).unwrap();
+        assert_eq!(image.rebases_applied, 1);
+        assert_eq!(
+            u64::from_le_bytes(image.memory[0x1000..0x1008].try_into().unwrap()),
+            0x1_0000_0123
+        );
+    }
+
+    #[test]
     fn rejects_chained_fixups_until_their_format_is_supported() {
         let mut bytes = sample_image(&[], &[]);
         let mut chained = vec![0; 16];
@@ -1063,6 +1114,35 @@ mod tests {
         assert!(matches!(
             map_arm64(&bytes, &LoadOptions::default()),
             Err(LoadError::Unsupported("LC_DYLD_CHAINED_FIXUPS"))
+        ));
+    }
+
+    #[test]
+    fn rejects_malformed_rebase_opcodes_and_locations() {
+        assert!(matches!(
+            map_arm64(&sample_image(&[0x90], &[]), &LoadOptions::default()),
+            Err(LoadError::Unsupported("unknown dyld rebase opcode"))
+        ));
+
+        let mut out_of_range = vec![0x11, 0x20];
+        out_of_range.extend(uleb(0x2000));
+        out_of_range.push(0x51);
+        assert!(matches!(
+            map_arm64(&sample_image(&out_of_range, &[]), &LoadOptions::default()),
+            Err(LoadError::InvalidImage(
+                "rebase location exceeds its segment"
+            ))
+        ));
+    }
+
+    #[test]
+    fn rejects_bind_offset_overflow() {
+        assert!(matches!(
+            map_arm64(
+                &sample_image(&[], &overflowing_bind_stream()),
+                &LoadOptions::default()
+            ),
+            Err(LoadError::InvalidImage("bind offset overflow"))
         ));
     }
 

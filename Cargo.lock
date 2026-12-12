@@ -42,6 +42,7 @@ name = "butterfly-cli"
 version = "0.1.0"
 dependencies = [
  "butterfly-core",
+ "butterfly-emu",
  "butterfly-macho",
  "serde",
  "toml",
@@ -51,6 +52,13 @@ dependencies = [
 [[package]]
 name = "butterfly-core"
 version = "0.1.0"
+
+[[package]]
+name = "butterfly-emu"
+version = "0.1.0"
+dependencies = [
+ "butterfly-macho",
+]
 
 [[package]]
 name = "butterfly-macho"
