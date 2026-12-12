@@ -881,6 +881,10 @@ impl Machine {
         Ok(address)
     }
 
+    fn write_bytes(&mut self, address: u64, bytes: &[u8]) -> Result<(), EmuError> {
+        self.write_mem(address, bytes)
+    }
+
     fn write_u64(&mut self, address: u64, value: u64) -> Result<(), EmuError> {
         self.write_mem(address, &value.to_le_bytes())
     }

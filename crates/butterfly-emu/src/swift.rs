@@ -32,6 +32,20 @@ pub(crate) fn register(host: &mut HashMap<&'static str, HostFn>) {
     host.insert("_swift_once", once);
     host.insert("_swift_getSingletonMetadata", singleton_metadata);
     host.insert("_swift_getWitnessTable", witness_table);
+    host.insert("_swift_allocBox", alloc_box);
+    host.insert("_swift_allocEmptyBox", alloc_empty_box);
+    host.insert("_swift_projectBox", project_box);
+    host.insert("_swift_bufferAllocate", buffer_allocate);
+    host.insert("_swift_getObjectType", object_type);
+    host.insert("_swift_getDynamicType", object_type);
+    host.insert("_swift_weakInit", weak_init);
+    host.insert("_swift_weakAssign", weak_assign);
+    host.insert("_swift_weakDestroy", zero);
+    host.insert("_swift_weakLoadStrong", weak_load_strong);
+    host.insert("_swift_unownedRetain", retain);
+    host.insert("_swift_unownedRelease", release);
+    host.insert("_swift_unownedRetainStrong", retain);
+    host.insert("_swift_stdlib_random", stdlib_random);
     host.insert("_swift_beginAccess", zero);
     host.insert("_swift_endAccess", zero);
     host.insert("_swift_willThrow", zero);
@@ -160,4 +174,90 @@ fn witness_table(machine: &mut Machine) -> Result<u64, EmuError> {
     machine.write_u64(table, conformance)?;
     machine.witness_tables.insert(conformance, table);
     Ok(table)
+}
+
+/// A box is a heap object whose value lives after the 16-byte header.
+const BOX_VALUE_OFFSET: u64 = 16;
+
+/// `SwiftBox *swift_allocBox(const void *type)`: a box holding a 16-byte value.
+fn alloc_box(machine: &mut Machine) -> Result<u64, EmuError> {
+    let metadata = machine.arg(0)?;
+    let box_object = machine.heap_alloc(BOX_VALUE_OFFSET + 16)?;
+    machine.write_u64(box_object, metadata)?;
+    machine.write_u64(box_object + COUNT_OFFSET, 1)?;
+    Ok(box_object)
+}
+
+/// `SwiftBox *swift_allocEmptyBox(void)`: a box with no value.
+fn alloc_empty_box(machine: &mut Machine) -> Result<u64, EmuError> {
+    let box_object = machine.heap_alloc(BOX_VALUE_OFFSET)?;
+    machine.write_u64(box_object + COUNT_OFFSET, 1)?;
+    Ok(box_object)
+}
+
+/// `void *swift_projectBox(SwiftBox *box)`: the address of the value inside the box.
+fn project_box(machine: &mut Machine) -> Result<u64, EmuError> {
+    Ok(machine.arg(0)? + BOX_VALUE_OFFSET)
+}
+
+/// `void *swift_bufferAllocate(const void *metadata, size_t size, size_t alignMask)`
+fn buffer_allocate(machine: &mut Machine) -> Result<u64, EmuError> {
+    let metadata = machine.arg(0)?;
+    let size = machine.arg(1)?;
+    let object = machine.heap_alloc(size)?;
+    machine.write_u64(object, metadata)?;
+    machine.write_u64(object + COUNT_OFFSET, 1)?;
+    Ok(object)
+}
+
+/// `const void *swift_getObjectType(void *object)`: the metadata word of a heap object.
+fn object_type(machine: &mut Machine) -> Result<u64, EmuError> {
+    let object = machine.arg(0)?;
+    if !in_heap(object) {
+        return Ok(0);
+    }
+    machine.read_u64(object)
+}
+
+/// `void swift_weakInit(WeakReference *ref, void *object)`
+/// A weak reference stores the object's address. Objects are never freed yet, so the
+/// reference never needs to be cleared.
+fn weak_init(machine: &mut Machine) -> Result<u64, EmuError> {
+    let reference = machine.arg(0)?;
+    let object = machine.arg(1)?;
+    machine.write_u64(reference, object)?;
+    Ok(reference)
+}
+
+/// `void swift_weakAssign(WeakReference *ref, void *object)`
+fn weak_assign(machine: &mut Machine) -> Result<u64, EmuError> {
+    let reference = machine.arg(0)?;
+    let object = machine.arg(1)?;
+    machine.write_u64(reference, object)?;
+    Ok(reference)
+}
+
+/// `void *swift_weakLoadStrong(WeakReference *ref)`: a retained strong reference, or nil.
+fn weak_load_strong(machine: &mut Machine) -> Result<u64, EmuError> {
+    let object = machine.read_u64(machine.arg(0)?)?;
+    adjust_count(machine, object, 1)?;
+    Ok(object)
+}
+
+/// `void swift_stdlib_random(void *buffer, size_t length)`: fills the buffer. Values come
+/// from a fixed-seed generator, so runs are repeatable; this is not secure randomness.
+fn stdlib_random(machine: &mut Machine) -> Result<u64, EmuError> {
+    const MAX_LENGTH: u64 = 1 << 20;
+    let buffer = machine.arg(0)?;
+    let length = machine.arg(1)?.min(MAX_LENGTH);
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut bytes = Vec::with_capacity(length as usize);
+    for _ in 0..length {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        bytes.push(state as u8);
+    }
+    machine.write_bytes(buffer, &bytes)?;
+    Ok(0)
 }
