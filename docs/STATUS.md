@@ -46,8 +46,8 @@ decrypt them.
   UIKit is a no-op beyond what the screen needs.
 - **Layers:** a view stands in for its layer. Layer properties are set, never drawn.
 - **Radio buttons:** drawn as plain buttons with a "○" marker, not as radio controls.
-- **Text fields:** single-line typing only. No cursor, selection, or click-to-focus; the
-  first text field on the screen receives the keys.
+- **Text fields:** single-line typing with a click-to-focus and a cursor. No selection,
+  and no text-entry keyboard beyond characters and Backspace.
 - **Layout:** the app's frames are used as constraints. Views the app doesn't frame
   stack vertically.
 - **Variadic factories:** `arrayWithObjects:` reads its extra arguments from the stack

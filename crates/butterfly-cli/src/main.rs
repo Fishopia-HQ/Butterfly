@@ -776,6 +776,24 @@ fn run_ipa(
     Ok(())
 }
 
+/// The node with this emulated address, searching depth-first.
+fn find_node(node: &butterfly_emu::ScreenNode, address: u64) -> Option<&butterfly_emu::ScreenNode> {
+    if node.address == address {
+        return Some(node);
+    }
+    node.children.iter().find_map(|child| find_node(child, address))
+}
+
+/// The field typing goes to: the focused text field, or else the first one on the screen.
+fn text_target(screen: &butterfly_emu::ScreenNode, focused: Option<u64>) -> Option<(u64, String)> {
+    match focused.and_then(|address| find_node(screen, address)) {
+        Some(node) if node.class == "UITextField" => {
+            Some((node.address, node.text.clone().unwrap_or_default()))
+        }
+        _ => find_text_field(screen),
+    }
+}
+
 /// The first text field on the screen: its emulated address and the text it holds.
 fn find_text_field(node: &butterfly_emu::ScreenNode) -> Option<(u64, String)> {
     if node.class == "UITextField" {
@@ -812,6 +830,7 @@ fn print_screen(node: &butterfly_emu::ScreenNode, depth: usize) {
 /// of each node, so a click on a node can be sent to the app.
 fn build_tree(
     screen: &butterfly_emu::ScreenNode,
+    focused: Option<u64>,
 ) -> Result<(butterfly_core::ViewTree, std::collections::HashMap<butterfly_core::ViewId, u64>), Box<dyn Error>> {
     use butterfly_core::{LayoutAttribute, ViewId, ViewKind, ViewTree};
 
@@ -820,6 +839,7 @@ fn build_tree(
         addresses: &mut std::collections::HashMap<ViewId, u64>,
         node: &butterfly_emu::ScreenNode,
         parent_class: Option<&str>,
+        focused: Option<u64>,
     ) -> Result<ViewId, Box<dyn Error>> {
         let text = node.text.clone().unwrap_or_default();
         // Radio buttons are plain buttons in the window, so mark them with a circle.
@@ -832,8 +852,17 @@ fn build_tree(
             "UILabel" => ViewKind::Label { text },
             "UIButton" => ViewKind::Button { title: text },
             // Controls the window cannot draw yet appear as text placeholders.
-            "UITextField" if text.is_empty() => ViewKind::Label { text: "[text field]".into() },
-            "UITextField" => ViewKind::Label { text: format!("[{text}]") },
+            // Text fields are clickable so a click can focus them; the cursor shows focus.
+            "UITextField" => {
+                let is_focused = focused == Some(node.address);
+                let shown = if text.is_empty() && !is_focused {
+                    "text field".to_string()
+                } else {
+                    text.clone()
+                };
+                let cursor = if is_focused { "|" } else { "" };
+                ViewKind::Button { title: format!("[{shown}{cursor}]") }
+            }
             "UIImageView" => ViewKind::Label { text: "[image]".into() },
             _ => ViewKind::Container,
         };
@@ -850,7 +879,7 @@ fn build_tree(
             }
         }
         for child in &node.children {
-            let child = add(tree, addresses, child, Some(node.class.as_str()))?;
+            let child = add(tree, addresses, child, Some(node.class.as_str()), focused)?;
             tree.add_subview(id, child)?;
         }
         Ok(id)
@@ -858,7 +887,7 @@ fn build_tree(
 
     let mut tree = ViewTree::new();
     let mut addresses = std::collections::HashMap::new();
-    let root = add(&mut tree, &mut addresses, screen, None)?;
+    let root = add(&mut tree, &mut addresses, screen, None, focused)?;
     tree.set_root(root)?;
     Ok((tree, addresses))
 }
@@ -896,30 +925,39 @@ fn show_screen(
         butterfly_sdl::DEFAULT_FONT,
         18,
     )?;
+    let mut focused: Option<u64> = None;
     loop {
-        let (mut tree, addresses) = build_tree(&screen)?;
+        let (mut tree, addresses) = build_tree(&screen, focused)?;
         loop {
             tree.layout(bounds)?;
             backend.present(&tree)?;
             let mut tapped = None;
             let mut typed = false;
+            let mut focus_changed = false;
             for event in backend.poll_events(&mut tree) {
                 match event {
                     Event::Quit => return Ok(()),
                     Event::Tap(id) => {
                         if let Some(address) = addresses.get(&id) {
-                            tapped = Some(*address);
+                            let is_field = find_node(&screen, *address)
+                                .is_some_and(|node| node.class == "UITextField");
+                            if is_field {
+                                focused = Some(*address);
+                                focus_changed = true;
+                            } else {
+                                tapped = Some(*address);
+                            }
                         }
                     }
                     Event::Text(ch) => {
-                        if let Some((field, mut text)) = find_text_field(&screen) {
+                        if let Some((field, mut text)) = text_target(&screen, focused) {
                             text.push(ch);
                             session.set_text(field, &text);
                             typed = true;
                         }
                     }
                     Event::Key { code, down: true } if code == butterfly_core::key::BACKSPACE => {
-                        if let Some((field, mut text)) = find_text_field(&screen) {
+                        if let Some((field, mut text)) = text_target(&screen, focused) {
                             text.pop();
                             session.set_text(field, &text);
                             typed = true;
@@ -940,6 +978,9 @@ fn show_screen(
                 if let Some(next) = session.screen() {
                     screen = next;
                 }
+                break;
+            }
+            if focus_changed {
                 break;
             }
         }
