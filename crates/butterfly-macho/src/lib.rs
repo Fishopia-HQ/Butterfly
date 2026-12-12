@@ -18,6 +18,8 @@
 use std::fmt;
 
 pub mod loader;
+mod chained;
+pub mod exports;
 
 const MH_MAGIC_64: u32 = 0xfeed_facf;
 const FAT_MAGIC: u32 = 0xcafe_babe;
@@ -33,6 +35,7 @@ const LC_SEGMENT_64: u32 = 0x0000_0019;
 const LC_DYLD_INFO: u32 = 0x0000_0022;
 const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
 const LC_MAIN: u32 = 0x8000_0028;
+const LC_DYLD_EXPORTS_TRIE: u32 = 0x8000_0033;
 const LC_LOAD_DYLIB: u32 = 0x0000_000c;
 const LC_LOAD_WEAK_DYLIB: u32 = 0x8000_0018;
 const LC_REEXPORT_DYLIB: u32 = 0x8000_001f;
@@ -210,6 +213,8 @@ pub struct Slice {
     pub sections: Vec<Section>,
     /// Rebase and bind opcode streams, if the image uses LC_DYLD_INFO(_ONLY).
     pub dyld_info: Option<DyldInfo>,
+    /// Data range for LC_DYLD_EXPORTS_TRIE, when present.
+    pub exports_trie: Option<(u32, u32)>,
     /// Entry point offset from LC_MAIN, relative to the __TEXT segment's vmaddr.
     pub entry_offset: Option<u64>,
     /// Where this slice starts in the input file (0 for thin files).
@@ -510,6 +515,7 @@ fn parse_thin(bytes: &[u8], endian: Endian) -> Result<Slice, ParseError> {
     let mut sections = Vec::new();
     let mut dyld_info = None;
     let mut entry_offset = None;
+    let mut exports_trie = None;
     for _ in 0..ncmds {
         if cursor
             .checked_add(8)
@@ -704,6 +710,18 @@ fn parse_thin(bytes: &[u8], endian: Endian) -> Result<Slice, ParseError> {
                     "multiple chained-fixups commands",
                 ));
             }
+        } else if command == LC_DYLD_EXPORTS_TRIE {
+            if command_size < 16 {
+                return Err(ParseError::InvalidLoadCommand(
+                    "exports trie command is smaller than its fixed fields",
+                ));
+            }
+            let offset = endian.u32(&payload[8..12])?;
+            let size = endian.u32(&payload[12..16])?;
+            validate_command_data_range(bytes, offset, size, "exports trie")?;
+            if exports_trie.replace((offset, size)).is_some() {
+                return Err(ParseError::InvalidLoadCommand("multiple exports trie commands"));
+            }
         } else if command == LC_MAIN {
             if command_size < 24 {
                 return Err(ParseError::InvalidLoadCommand(
@@ -746,6 +764,7 @@ fn parse_thin(bytes: &[u8], endian: Endian) -> Result<Slice, ParseError> {
         sections,
         dyld_info,
         entry_offset,
+        exports_trie,
         offset: 0,
         size: bytes.len(),
     })

@@ -4,6 +4,7 @@
 //! locations with reserved stub addresses. It does not create executable memory,
 //! emit stub instructions, or execute the image.
 
+use crate::chained::ChainedFixup;
 use crate::{parse, Architecture, DyldInfo, FileType, ParseError, Segment, Slice};
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
@@ -74,7 +75,7 @@ impl Default for LoadOptions {
 pub enum LoadError {
     Parse(ParseError),
     NoArm64Slice,
-    Encrypted,
+    Encrypted { cryptid: u32 },
     Unsupported(&'static str),
     InvalidImage(&'static str),
     InvalidImageDetail(String),
@@ -85,7 +86,10 @@ impl fmt::Display for LoadError {
         match self {
             Self::Parse(error) => write!(f, "{error}"),
             Self::NoArm64Slice => f.write_str("Mach-O has no arm64 slice"),
-            Self::Encrypted => f.write_str("encrypted Mach-O images cannot be mapped"),
+            Self::Encrypted { cryptid } => write!(
+                f,
+                "this binary is FairPlay-encrypted (cryptid {cryptid}); only decrypted (cryptid 0) binaries can be loaded"
+            ),
             Self::Unsupported(what) => write!(f, "unsupported Mach-O feature: {what}"),
             Self::InvalidImage(what) => write!(f, "invalid Mach-O image: {what}"),
             Self::InvalidImageDetail(what) => write!(f, "invalid Mach-O image: {what}"),
@@ -170,7 +174,8 @@ pub fn map_arm64(bytes: &[u8], options: &LoadOptions) -> Result<LoadedImage, Loa
         .find(|slice| slice.architecture == Architecture::Arm64)
         .ok_or(LoadError::NoArm64Slice)?;
     if slice.is_encrypted() {
-        return Err(LoadError::Encrypted);
+        let cryptid = slice.encryption.map_or(0, |info| info.cryptid);
+        return Err(LoadError::Encrypted { cryptid });
     }
     if slice.file_type != FileType::Execute {
         return Err(LoadError::Unsupported(
@@ -236,10 +241,23 @@ pub fn map_arm64(bytes: &[u8], options: &LoadOptions) -> Result<LoadedImage, Loa
         target.copy_from_slice(source);
     }
 
-    if let Some(info) = &slice.dyld_info {
-        if info.chained_fixups.is_some() {
-            return Err(LoadError::Unsupported("LC_DYLD_CHAINED_FIXUPS"));
-        }
+    if let Some((offset, size)) = slice.dyld_info.as_ref().and_then(|info| info.chained_fixups) {
+        let applied = apply_chained(
+            slice,
+            slice_bytes,
+            offset,
+            size,
+            preferred_base,
+            slide,
+            &mut image.memory,
+            options,
+            &mut image.bind_slots,
+        )?;
+        image.rebases_applied = applied.rebases;
+        image.stubs = applied.stubs;
+        image.unresolved_symbols = applied.unresolved;
+        image.binds_applied = applied.binds;
+    } else if let Some(info) = &slice.dyld_info {
         image.rebases_applied = apply_rebases(slice, slice_bytes, info, slide, &mut image.memory)?;
         let (stubs, unresolved, bind_count) = apply_binds(
             slice,
@@ -255,6 +273,99 @@ pub fn map_arm64(bytes: &[u8], options: &LoadOptions) -> Result<LoadedImage, Loa
     }
 
     Ok(image)
+}
+
+struct ChainedApplied {
+    rebases: usize,
+    binds: usize,
+    stubs: Vec<ImportStub>,
+    unresolved: Vec<String>,
+}
+
+/// Applies LC_DYLD_CHAINED_FIXUPS: rebases write pointers, binds go through the same
+/// stub and slot code as dyld opcode binds.
+#[allow(clippy::too_many_arguments)]
+fn apply_chained(
+    slice: &Slice,
+    slice_bytes: &[u8],
+    offset: u32,
+    size: u32,
+    preferred_base: u64,
+    slide: i128,
+    memory: &mut [u8],
+    options: &LoadOptions,
+    bind_slots: &mut Vec<BindSlot>,
+) -> Result<ChainedApplied, LoadError> {
+    let start = usize::try_from(offset)
+        .map_err(|_| LoadError::InvalidImage("chained fixups offset does not fit"))?;
+    let end = start
+        .checked_add(
+            usize::try_from(size)
+                .map_err(|_| LoadError::InvalidImage("chained fixups size does not fit"))?,
+        )
+        .ok_or(LoadError::InvalidImage("chained fixups range overflow"))?;
+    let blob = slice_bytes
+        .get(start..end)
+        .ok_or(LoadError::InvalidImage("chained fixups are outside the slice"))?;
+
+    let fixups = crate::chained::decode(blob, memory, preferred_base, &slice.segments)?;
+    let mut applied = ChainedApplied {
+        rebases: 0,
+        binds: 0,
+        stubs: Vec::new(),
+        unresolved: Vec::new(),
+    };
+    let mut stub_addresses = BTreeMap::new();
+    for fixup in fixups {
+        match fixup {
+            ChainedFixup::Rebase { address, target } => {
+                let index = address
+                    .checked_sub(preferred_base)
+                    .and_then(|value| usize::try_from(value).ok())
+                    .ok_or(LoadError::InvalidImage("chained rebase precedes the image"))?;
+                let value = target.wrapping_add(slide as u64);
+                let slot = memory
+                    .get_mut(index..index + 8)
+                    .ok_or(LoadError::InvalidImage("chained rebase is outside the image"))?;
+                slot.copy_from_slice(&value.to_le_bytes());
+                applied.rebases += 1;
+            }
+            ChainedFixup::Bind {
+                address,
+                segment_index,
+                symbol,
+                library_ordinal,
+                weak,
+                addend,
+            } => {
+                let segment = slice
+                    .segments
+                    .get(segment_index)
+                    .ok_or(LoadError::InvalidImage("chained bind names a missing segment"))?;
+                let state = BindState {
+                    dylib_ordinal: library_ordinal,
+                    symbol: Some(symbol),
+                    weak,
+                    bind_type: BIND_TYPE_POINTER,
+                    addend,
+                    segment_index: Some(segment_index),
+                    segment_offset: address.wrapping_sub(segment.vmaddr),
+                };
+                bind_one(
+                    slice,
+                    &state,
+                    options,
+                    memory,
+                    &mut applied.stubs,
+                    &mut applied.unresolved,
+                    &mut stub_addresses,
+                    bind_slots,
+                )?;
+                applied.binds += 1;
+            }
+        }
+    }
+    Ok(applied)
 }
 
 fn map_sections(
@@ -1170,24 +1281,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rejects_chained_fixups_until_their_format_is_supported() {
-        let mut bytes = sample_image(&[], &[]);
-        let mut chained = vec![0; 16];
-        put_u32(&mut chained, 0, 0x8000_0034);
-        put_u32(&mut chained, 4, 16);
-        put_u32(&mut chained, 8, 0x200);
-        put_u32(&mut chained, 12, 8);
-        let command_start = 32 + 72 + 48 + dylib_command("/usr/lib/libSystem.B.dylib").len() + 24;
-        let command_end = command_start + chained.len();
-        bytes[command_start..command_end].copy_from_slice(&chained);
-        put_u32(&mut bytes, 16, 5);
-        put_u32(&mut bytes, 20, (command_end - 32) as u32);
-        assert!(matches!(
-            map_arm64(&bytes, &LoadOptions::default()),
-            Err(LoadError::Unsupported("LC_DYLD_CHAINED_FIXUPS"))
-        ));
-    }
 
     #[test]
     fn rejects_malformed_rebase_opcodes_and_locations() {
@@ -1235,7 +1328,7 @@ mod tests {
         );
         assert_eq!(
             map_arm64(&bytes, &LoadOptions::default()),
-            Err(LoadError::Encrypted)
+            Err(LoadError::Encrypted { cryptid: 1 })
         );
 
         let bytes = sample_image(&[], &[]);
