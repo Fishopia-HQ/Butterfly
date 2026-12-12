@@ -4,7 +4,7 @@ A Linux-first compatibility layer for **source-based** iOS-style apps. You write
 obtain an app as a folder of Swift or C sources with a `butterfly.toml` manifest,
 and Butterfly builds it against a UIKit-style API implemented in Rust and Swift.
 
-Butterfly is on early verison so .ipa in unsupported , only swift apps supported
+Butterfly is on early verison so .ipa in supported but may cause error , only swift apps supported
 
 ## Build and test
 
