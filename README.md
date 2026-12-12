@@ -25,7 +25,7 @@ apps/
   tables/           Table-view demo
   tictactoe/        Playable button-based game demo
   webkit/           Embedded WebKitGTK demo
-  foundation/       Foundation run-loop and timer demo
+  foundation/       Foundation run-loop, timer, GCD, notification, and sandbox demo
 ```
 
 ## Build and test
@@ -85,6 +85,8 @@ entry = "src/main.swift"
   protocols (demos in `apps/tables`, `apps/tictactoe`, and `apps/webkit`).
 - Limited: WebKit pages render into the SDL view; pointer forwarding, navigation
   delegates, and JavaScript message handlers are not implemented.
+- Added: NSRunLoop-backed NSTimer delivery, notification center, JSON-backed
+  NSUserDefaults, sandbox-mapped NSFileManager, and main/global dispatch queues.
 - Compatibility shims: UIKit controls and view controllers; Foundation/CoreFoundation
   data types and run-loop-style APIs; CoreGraphics/CoreText geometry and drawing
   types; QuartzCore layers/animations/display-link types; ImageIO/AVFoundation;

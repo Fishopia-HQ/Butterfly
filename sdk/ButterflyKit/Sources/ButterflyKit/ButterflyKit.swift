@@ -562,6 +562,237 @@ public final class UITapGestureRecognizer: UIGestureRecognizer {
 public final class UIPanGestureRecognizer: UIGestureRecognizer {}
 public final class UIPinchGestureRecognizer: UIGestureRecognizer {}
 
+public final class NSTimer {
+    public let timeInterval: TimeInterval
+    public private(set) var isValid: Bool = true
+    private let repeats: Bool
+    private let block: () -> Void
+    private var elapsed: TimeInterval = 0
+
+    private init(timeInterval: TimeInterval, repeats: Bool, block: @escaping () -> Void) {
+        self.timeInterval = max(timeInterval, 0.001)
+        self.repeats = repeats
+        self.block = block
+    }
+
+    public static func scheduledTimer(
+        withTimeInterval interval: TimeInterval,
+        repeats: Bool,
+        block: @escaping (NSTimer) -> Void
+    ) -> NSTimer {
+        var timer: NSTimer!
+        timer = NSTimer(timeInterval: interval, repeats: repeats) {
+            block(timer)
+        }
+        NSRunLoop.main.add(timer)
+        return timer
+    }
+
+    public func invalidate() {
+        isValid = false
+        NSRunLoop.main.remove(self)
+    }
+
+    fileprivate func tick(_ deltaSeconds: TimeInterval) {
+        guard isValid else { return }
+        elapsed += max(deltaSeconds, 0)
+        guard elapsed >= timeInterval else { return }
+        elapsed.formTruncatingRemainder(dividingBy: timeInterval)
+        block()
+        if !repeats {
+            invalidate()
+        }
+    }
+
+}
+
+public final class NSRunLoop {
+    public static let main = NSRunLoop()
+    private var timers: [ObjectIdentifier: NSTimer] = [:]
+    private var pending: [() -> Void] = []
+
+    public func add(_ timer: NSTimer) {
+        timers[ObjectIdentifier(timer)] = timer
+    }
+
+    public func remove(_ timer: NSTimer) {
+        timers.removeValue(forKey: ObjectIdentifier(timer))
+    }
+
+    public func enqueue(_ block: @escaping () -> Void) {
+        pending.append(block)
+    }
+
+    public func tick(deltaSeconds: TimeInterval) {
+        for timer in Array(timers.values) {
+            timer.tick(deltaSeconds)
+        }
+        for (key, timer) in timers where !timer.isValid {
+            timers.removeValue(forKey: key)
+        }
+        let blocks = pending
+        pending.removeAll(keepingCapacity: true)
+        for block in blocks {
+            block()
+        }
+    }
+}
+
+public struct Notification {
+    public struct Name: Hashable, ExpressibleByStringLiteral {
+        public let rawValue: String
+        public init(_ rawValue: String) { self.rawValue = rawValue }
+        public init(rawValue: String) { self.rawValue = rawValue }
+        public init(stringLiteral value: String) { rawValue = value }
+    }
+    public let name: Name
+    public init(name: Name) { self.name = name }
+}
+
+public final class NotificationCenter {
+    public static let `default` = NotificationCenter()
+    public typealias Observer = (Notification) -> Void
+    private var observers: [String: [ObjectIdentifier: Observer]] = [:]
+    private final class ObserverToken: NSObject {}
+
+    public func addObserver(
+        forName name: Notification.Name?,
+        object: AnyObject?,
+        queue: OperationQueue?,
+        using block: @escaping Observer
+    ) -> AnyObject {
+        let token = ObserverToken()
+        let key = name?.rawValue ?? ""
+        observers[key, default: [:]][ObjectIdentifier(token)] = block
+        return token
+    }
+
+    public func removeObserver(_ observer: AnyObject?) {
+        if let token = observer as? ObserverToken {
+            let id = ObjectIdentifier(token)
+            for key in observers.keys {
+                observers[key]?.removeValue(forKey: id)
+            }
+        }
+    }
+
+    public func post(name: Notification.Name, object: AnyObject? = nil) {
+        let notification = Notification(name: name)
+        if let blocks = observers[name.rawValue]?.values {
+            for block in blocks {
+                block(notification)
+            }
+        }
+    }
+}
+
+public typealias OperationQueue = Foundation.OperationQueue
+
+public final class DispatchQueue {
+    public static let main = DispatchQueue()
+    public static let global = DispatchQueue()
+
+    public func async(_ block: @escaping () -> Void) {
+        if self === DispatchQueue.main {
+            NSRunLoop.main.enqueue(block)
+        } else {
+            DispatchQueueWorker.shared.execute(block)
+        }
+    }
+
+    public func sync(_ block: () -> Void) {
+        block()
+    }
+
+    public func asyncAfter(deadline: DispatchTime, execute block: @escaping () -> Void) {
+        let nanoseconds = deadline.uptimeNanoseconds
+        let seconds = Double(nanoseconds) / 1_000_000_000.0
+        NSTimer.scheduledTimer(withTimeInterval: seconds, repeats: false) { _ in
+            block()
+        }
+    }
+}
+
+public struct DispatchTime {
+    public let uptimeNanoseconds: UInt64
+    public static let now = DispatchTime(uptimeNanoseconds: 0)
+}
+
+private final class DispatchQueueWorker {
+    static let shared = DispatchQueueWorker()
+    private let lock = NSLock()
+    private var workers: [Thread] = []
+
+    func execute(_ block: @escaping () -> Void) {
+        lock.lock()
+        let thread = Thread(block: block)
+        workers.append(thread)
+        lock.unlock()
+        thread.start()
+    }
+}
+
+public final class NSUserDefaults {
+    public static let standard = NSUserDefaults()
+    private let url: URL
+    private var values: [String: Any]
+
+    private init() {
+        let directory = URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent(".Butterfly")
+        try? FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true
+        )
+        url = directory.appendingPathComponent("standard.json")
+        values = (try? Data(contentsOf: url))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+    }
+
+    public func object(forKey key: String) -> Any? { values[key] }
+    public func set(_ value: Any?, forKey key: String) {
+        if let value {
+            values[key] = value
+        } else {
+            values.removeValue(forKey: key)
+        }
+        guard JSONSerialization.isValidJSONObject(values),
+              let data = try? JSONSerialization.data(withJSONObject: values) else {
+            return
+        }
+        try? data.write(to: url, options: .atomic)
+    }
+}
+
+public final class NSFileManager {
+    public static let `default` = NSFileManager()
+    private let sandboxRoot = URL(fileURLWithPath: NSHomeDirectory())
+        .appendingPathComponent(".Butterfly")
+
+    public func fileExists(atPath path: String) -> Bool {
+        FileManager.default.fileExists(atPath: mappedPath(path))
+    }
+
+    public func createDirectory(atPath path: String, withIntermediateDirectories: Bool) -> Bool {
+        (try? FileManager.default.createDirectory(
+            at: URL(fileURLWithPath: mappedPath(path)),
+            withIntermediateDirectories: withIntermediateDirectories
+        )) != nil
+    }
+
+    private func mappedPath(_ path: String) -> String {
+        if path.hasPrefix("/") {
+            let relative = String(path.dropFirst())
+            var mapped = sandboxRoot
+            for component in relative.split(separator: "/") {
+                mapped.appendPathComponent(String(component))
+            }
+            return mapped.path
+        }
+        return sandboxRoot.appendingPathComponent(path).path
+    }
+}
+
 public struct UIScreen {
     public static let main = UIScreen()
     public var bounds: CGRect = CGRect(x: 0, y: 0, width: 390, height: 844)
@@ -644,6 +875,12 @@ public enum Butterfly {
     ) {
         stack = [controller]
         _ = bf_set_root(controller.view.handle)
+        controller.viewDidLoad()
+        controller.viewWillAppear(false)
+        controller.viewDidAppear(false)
+        bf_set_frame_callback({ dtMs, _ in
+            NSRunLoop.main.tick(deltaSeconds: Double(dtMs) / 1000.0)
+        }, nil)
         let status = bf_run(title, width, height, { handle, _ in
             tapHandlers[handle]?()
         }, { handle, row, _ in
@@ -658,15 +895,25 @@ public enum Butterfly {
     /// Call it from a tap handler. The previous page stays alive underneath.
     public static func push(_ controller: UIViewController) {
         precondition(!stack.isEmpty, "Butterfly.push called before Butterfly.run")
+        let previous = stack.last
+        previous?.viewWillDisappear(false)
         stack.append(controller)
         show(controller)
+        controller.viewDidLoad()
+        controller.viewWillAppear(false)
+        controller.viewDidAppear(false)
+        previous?.viewDidDisappear(false)
     }
 
     /// Returns to the previous page. Does nothing on the first page.
     public static func pop() {
         guard stack.count > 1 else { return }
+        stack.last?.viewWillDisappear(false)
+        stack.last?.viewDidDisappear(false)
         stack.removeLast()
+        stack.last?.viewWillAppear(false)
         show(stack[stack.count - 1])
+        stack.last?.viewDidAppear(false)
     }
 
     private static func show(_ controller: UIViewController) {
@@ -678,7 +925,9 @@ public enum Butterfly {
     public static func onFrame(_ handler: @escaping (Double) -> Void) {
         frameHandler = handler
         bf_set_frame_callback({ dtMs, _ in
-            Butterfly.frameHandler?(Double(dtMs) / 1000.0)
+            let seconds = Double(dtMs) / 1000.0
+            NSRunLoop.main.tick(deltaSeconds: seconds)
+            Butterfly.frameHandler?(seconds)
         }, nil)
     }
 

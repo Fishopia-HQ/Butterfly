@@ -25,6 +25,16 @@ extern "C" {
     fn webkit_web_view_new() -> *mut c_void;
     fn webkit_web_view_load_uri(view: *mut c_void, uri: *const c_char);
     fn webkit_web_view_load_html(view: *mut c_void, html: *const c_char, base_uri: *const c_char);
+    fn webkit_web_view_evaluate_javascript(
+        view: *mut c_void,
+        script: *const c_char,
+        length: isize,
+        world_name: *const c_char,
+        source_uri: *const c_char,
+        cancellable: *mut c_void,
+        callback: *mut c_void,
+        user_data: *mut c_void,
+    );
 }
 
 #[link(name = "gdk_pixbuf-2.0")]
@@ -159,6 +169,42 @@ impl WebKitView {
                 break;
             }
         }
+    }
+
+    /// Clicks the element under (x, y), in points from the top-left of the web view.
+    /// Links and buttons get a click, so navigation works. Videos toggle play and pause.
+    /// The page sees an untrusted click, so browsers may block autoplay with sound.
+    pub(super) fn click(&self, x: f32, y: f32) {
+        let script = format!(
+            "(function(){{var el=document.elementFromPoint({x:.1},{y:.1});if(!el){{return;}}\
+             var video=el.closest?el.closest('video'):null;\
+             if(video){{if(video.paused){{video.play();}}else{{video.pause();}}return;}}\
+             var target=el.closest?el.closest('a,button,[role=button]'):null;\
+             (target||el).click();}})();"
+        );
+        let _ = self.run_script(&script);
+    }
+
+    /// Scrolls the page by `dy` points (positive scrolls down).
+    pub(super) fn scroll_by(&self, dy: f32) {
+        let _ = self.run_script(&format!("window.scrollBy(0,{dy:.1});"));
+    }
+
+    fn run_script(&self, script: &str) -> Result<(), Box<dyn Error>> {
+        let script = CString::new(script)?;
+        unsafe {
+            webkit_web_view_evaluate_javascript(
+                self.view,
+                script.as_ptr(),
+                -1,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        Ok(())
     }
 
     fn snapshot(&self) -> Result<Option<Snapshot>, Box<dyn Error>> {
